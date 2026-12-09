@@ -1,0 +1,33 @@
+# Python 位元組碼與快取
+__pycache__/
+*.py[cod]
+
+# Python 虛擬環境
+.venv/
+venv/
+
+# 測試與涵蓋率產物
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Python 打包產物
+build/
+dist/
+*.egg-info/
+
+# 本機環境變數檔
+.env
+.env.*
+!.env.example
+
+# 執行日誌，保留目錄用的空檔
+*.log
+/logs/*
+!/logs/.gitkeep
+
+# Windows 與 Office 暫存檔
+Thumbs.db
+Desktop.ini
+~$*.docx
