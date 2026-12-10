@@ -86,3 +86,40 @@ git_demo/
 ├── requirements.txt
 ├── .gitignore
 └── example.py
+
+我們三人預計按照以下方式分工：
+
+A：網路通訊（feature/network）
+負責 TCP Server、Client 網路連線、多執行緒、JSON 通訊協定、玩家連線管理、訊息廣播及斷線處理。
+
+主要檔案：
+
+server/server.py
+
+client/network.py
+
+common/protocol.py
+
+B：遊戲核心（feature/game）
+負責牌組、洗牌、發牌、玩家資料、回合順序、出牌、質疑、真假判定、淘汰、勝負及遊戲統計。
+
+主要檔案：
+
+server/game.py
+
+server/deck.py
+
+server/player.py
+
+server/statistics.py
+
+C：圖形介面（feature/gui）
+負責 Pygame 遊戲視窗、登入畫面、遊戲大廳、卡牌顯示及選取、出牌與質疑按鈕、翻牌畫面及遊戲結算。
+
+主要檔案：
+
+client/client.py
+
+client/ui.py
+
+assets/
