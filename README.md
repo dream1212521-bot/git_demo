@@ -98,9 +98,9 @@ git_demo/
 
 | 組員 | 負責項目 | Git 分支 | 主要開發技術 |
 | --- | --- | --- | --- |
-| 組員 A | 網路通訊與伺服器開發 | `feature/network` | Socket、TCP、Threading、Queue、JSON |
-| 組員 B | 遊戲核心與規則設計 | `feature/game` | Python、Class、資料結構、狀態機 |
-| 組員 C | 圖形介面與玩家操作 | `feature/gui` | Pygame、事件處理、2D GUI |
+| 陳東宇 | 網路通訊與伺服器開發 | `feature/network` | Socket、TCP、Threading、Queue、JSON |
+| 林威廷 | 遊戲核心與規則設計 | `feature/game` | Python、Class、資料結構、狀態機 |
+| 吳鈞林 | 圖形介面與玩家操作 | `feature/gui` | Pygame、事件處理、2D GUI |
 
 組員姓名將於正式確認分工後補上。
 
