@@ -42,3 +42,47 @@
 | `feature/gui` | 連線首頁、大廳、遊戲桌面、結算畫面與素材。 |
 
 三個功能分支使用同一份通訊協定與模組介面。開發時從 Repository 根目錄執行 Python 模組，個別模組的啟動方式會隨實作補上。
+
+git_demo/
+├── server/
+│   ├── __init__.py
+│   ├── server.py
+│   ├── game.py
+│   ├── deck.py
+│   ├── player.py
+│   └── statistics.py
+├── client/
+│   ├── __init__.py
+│   ├── client.py
+│   ├── network.py
+│   └── ui.py
+├── common/
+│   ├── __init__.py
+│   ├── protocol.py
+│   └── constants.py
+├── assets/
+│   ├── cards/
+│   ├── backgrounds/
+│   ├── avatars/
+│   └── sounds/
+├── data/
+│   └── rules.json
+├── logs/
+├── tests/
+│   ├── __init__.py
+│   ├── test_deck.py
+│   ├── test_game.py
+│   ├── test_protocol.py
+│   └── test_network.py
+├── docs/
+│   ├── PROJECT_SPEC.md
+│   ├── PROTOCOL.md
+│   ├── DEVELOPMENT.md
+│   ├── TEST_PLAN.md
+│   └── PROGRESS.md
+├── AGENTS.md
+├── Readme.docx
+├── README.md
+├── requirements.txt
+├── .gitignore
+└── example.py
