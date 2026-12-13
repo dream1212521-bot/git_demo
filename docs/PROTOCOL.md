@@ -1,0 +1,77 @@
+# JSON 通訊協定與模組介面
+
+本文件為整合草案 v0.1。README 已定義 TCP、UTF-8、每筆 JSON 以換行分隔與預設埠 1060，並暫定 16 KB 上限。以下欄位、錯誤代碼、版本與 Python 簽章為本次提案，可供 A、B、C 製作對應的模擬資料，待全組確認後作為整合基準。
+
+來源 [專案 README（9e08b92）](https://github.com/dream1212521-bot/git_demo/blob/9e08b9260f1cb0cfe9826096ae3a9396f36bcf2c/README.md)
+
+## 傳輸與封套
+
+- 每筆訊息是 UTF-8 JSON 物件，結尾為 LF（位元組 `0x0A`）。每筆 JSON 本體上限 16,384 位元組，LF 另計。封套使用標準 JSON 值。依位元組切出完整訊息後再解碼，處理跨次接收、合併接收及中文字被拆開的情況。
+- 封套固定為 `type`（字串）、`request_id`（整數或 `null`）、`payload`（物件）。表內欄位皆必填，明列 `null` 者可為空。請求只含表列欄位。一般整數欄位不接受布林值。
+- Client 的 `request_id` 從 1 開始，依同一連線的傳送順序嚴格遞增。A 為每條連線維護已接收的最大有效編號，重複或較小的編號回 `duplicate_request`，不再交給核心。重新建立 TCP 連線後可從 1 開始。
+- Server 對每個可辨識請求回覆一則同號的 `ack`、`error`、`rule_result` 或 `stats_result`。主動推送以及無法辨識請求編號的協定錯誤使用 `null`。TCP 傳完與收到 `ack` 是不同階段，GUI 以 Server 的回覆及快照更新狀態。
+- 每條連線的預設身分為未加入。Server 從連線查得 `player_id`。玩家本人身分不由 Client 封包指定。`join` 成功後才建立對應，`leave` 確認後關閉連線。
+
+## Client → Server
+
+| `type` | `payload` | 條件 |
+| --- | --- | --- |
+| `join` | `name: str` | 未加入，且 Server 在大廳。去除首尾空白後 1～20 個字元。 |
+| `ready` | `ready: bool` | 已加入且在大廳。 |
+| `start` | `{}` | 房主在大廳，玩家人數與準備狀態符合規格。 |
+| `play` | `round_id: int, turn_id: int, card_ids: list[str]` | 當前玩家，1～3 個互異的自有牌 ID。 |
+| `challenge` | `round_id: int, turn_id: int` | 當前玩家，且存在可質疑的上一手。 |
+| `leave` | `{}` | 已加入。 |
+| `return_lobby` | `{}` | 房主在結算畫面。再開局沿用 `ready` 與 `start`。 |
+| `rule_query` | `rule_id: str 或 null` | 已連線即可查詢。 `null` 回傳全部規則項目，指定 ID 回傳對應項目。 |
+| `stats_query` | `{}` | 已加入。回覆請求者自己的公開統計。 |
+
+## Server → Client
+
+下表使用 `common/protocol.py` 內的型別名稱。欄位 `rank` 使用 `A`、`K`、`Q`、`JOKER`。
+
+| `type` | `payload` | 收件人 |
+| --- | --- | --- |
+| `ack` | 僅 `join` 有 `player_id: str`，其餘為 `{}` | 請求者 |
+| `error` | `code: str, message: str`。文字供顯示，程式使用代碼 | 請求者或格式錯誤的連線 |
+| `state` | `PublicState` | 所有已加入玩家 |
+| `hand` | `PrivateHand` | 僅手牌所屬玩家 |
+| `reveal` | `state_version: int, round_id: int, target_rank: str, challenger_id: str, played_by: str, cards: list[Card], challenge_succeeded: bool, penalty_player_id: str, risk_stage: int, eliminated: bool` | 所有已加入玩家，且僅在完成質疑判定後 |
+| `game_over` | `state_version: int, winner_id: str 或 null, rounds: int, players: list[PlayerStats]` | 所有仍連線的已加入玩家 |
+| `rule_result` | `items: list[RuleItem]`。每項含 `id`、`question`、`answer` 字串 | 請求者 |
+| `stats_result` | `games_total: int, rounds_total: int, player: PlayerStats` | 請求者 |
+
+`PlayerStats` 欄位為 `player_id: str`、`games_played`、`wins`、`plays`、`challenges`、`challenges_won`，後五項為非負整數。結算事件內是本場資料，查詢是統計模組資料。百分比由畫面從計數換算，分母為零時顯示「—」。首版規則選單需控制在單一訊框上限內。
+
+## 快照與錯誤
+
+- 公開快照在每次成功變更時遞增 `state_version`。回合與行動 ID 為正整數，新回合遞增 `round_id`，每次交棒或新輪首位行動遞增 `turn_id`，兩者在同一 Server 執行期間不重用。大廳的 `round_id`、`turn_id`、`target_rank`、`active_player_id`、`last_play` 為 `null`。結算時 `active_player_id` 為 `null`。沒有可質疑牌時 `last_play` 為 `null`。
+- `ROUND_START` 與 `RESOLUTION` 是核心的過渡狀態。共用列舉保留兩者，預設只送穩定快照。 `last_play` 只含玩家 ID 與張數。 `risk_stage` 是已發生的次數，初始為 0，最多為 6。
+- 同一收件者依序收到適用的回覆、`reveal`、`state`、自己的 `hand`、`game_over`。每次 `state` 都配同版本的 `hand`，大廳或無手牌時為空清單。 `reveal` 的 `round_id` 指被質疑的輪次，`state_version` 指判定後發出的快照版本。GUI 可先呈現翻牌事件，操作前使用同版本狀態與手牌。新連線應清除舊快照。
+- A 回報 `invalid_json`（含無效 UTF-8）、`invalid_message`（錯誤型別或欄位）、`unknown_type`、`duplicate_request` 及 `message_too_large`。錯誤 JSON 與封套可略過該筆後繼續。超限視為致命錯誤，送錯誤後關閉，連線已失效時直接清理。EOF 時有未結尾資料，以不完整訊框記錄並關閉。
+- B 回報 `already_joined`、`not_joined`、`room_full`、`wrong_phase`、`not_host`、`not_enough_players`、`not_ready`、`not_your_turn`、`stale_turn`、`invalid_cards`、`no_last_play` 或 `unknown_rule`。失敗的遊戲操作不改變狀態，也不推出新快照。重送舊回合操作時由編號檢查拒絕，畫面等最新快照再決定下一步。
+
+### 出牌與畫面模擬資料
+
+以下三行是三筆獨立封包。先用 `state` 和自己的 `hand` 建立畫面，再產生 `play`。
+
+```jsonl
+{"type":"state","request_id":null,"payload":{"state_version":7,"phase":"PLAYER_TURN","round_id":2,"turn_id":5,"target_rank":"K","active_player_id":"p1","last_play":{"player_id":"p2","card_count":1},"players":[{"player_id":"p1","name":"小青","is_host":true,"ready":true,"connected":true,"alive":true,"card_count":5,"risk_stage":0},{"player_id":"p2","name":"小林","is_host":false,"ready":true,"connected":true,"alive":true,"card_count":4,"risk_stage":1}]}}
+{"type":"hand","request_id":null,"payload":{"state_version":7,"cards":[{"card_id":"c12","rank":"K"},{"card_id":"c02","rank":"A"},{"card_id":"c07","rank":"K"},{"card_id":"c18","rank":"Q"},{"card_id":"c20","rank":"JOKER"}]}}
+{"type":"play","request_id":4,"payload":{"round_id":2,"turn_id":5,"card_ids":["c12"]}}
+```
+
+## Python 模組介面
+
+下列簽章是給各分支實作的合約。 `common/protocol.py` 目前提供資料型別，解碼器、TCP、遊戲核心與 GUI 實作分別在各功能分支完成。
+
+| 檔案 | 提案介面與責任 |
+| --- | --- |
+| `common/constants.py` | 共用預設主機、埠、長度、人數、牌型、牌組、階段與出牌限制。 |
+| `common/protocol.py`（A） | `encode_message(message: Message) -> bytes`，輸出含 LF 的訊框。 `MessageDecoder.feed(chunk: bytes) -> list[Message \| FrameIssue]` 按接收順序回傳完整訊框或錯誤，並保留未完成的尾端。 `MessageDecoder.finish() -> FrameIssue \| None` 在 EOF 取出不完整訊框錯誤（`invalid_message`）。編碼時拒絕無效封套、無效 JSON 值或超長資料，拋出 `ValueError`。 |
+| `server/game.py`（B） | `Game.handle(player_id: str \| None, request: Message) -> GameResult` 及 `Game.disconnect(player_id: str) -> GameResult \| None`。斷線函式可重複呼叫，已離開者回傳 `None`。核心從 A 取得已檢查的請求格式，自行驗證權限、回合及規則。 |
+| `server/server.py`（A） | 接收執行緒把訊息及斷線交給同一條遊戲佇列。A 驗證格式、更新連線身分並分派 `GameResult`。 `reply` 送來源連線，`public_messages` 送所有已加入且連線的玩家，`private_messages` 依 Player ID 單獨送出。單一 Socket 的寫出需保持順序。 |
+| `client/network.py`（A） | `ClientNetwork.connect(host: str, port: int = DEFAULT_PORT) -> None` 在背景連線。 `send(message_type: str, payload: Mapping[str, object]) -> int` 將請求排入背景傳送並回傳編號，未連線時拋出 `ConnectionError`。 `events: queue.Queue[NetworkEvent]`，`close() -> None` 可重複呼叫。 |
+| `client/client.py`、`client/ui.py`（C） | GUI 主迴圈以 `get_nowait()` 取出 `NetworkEvent`。 `connected` 只表示 TCP 已連通，收到 `join` 的 `ack` 後才算加入大廳。 `message` 內為 Server 封包，其餘事件用來更新連線畫面，`detail` 提供文字原因或 `None`。 |
+
+`GameResult` 的清單內放已篩選的 JSON 封包。Server 依事件次序送出，將私人手牌放在同版本公開 `state` 之後，並將 `game_over` 放在手牌更新之後。 `leave` 的回覆仍送給原連線，該玩家不再收公開或私人推送。
