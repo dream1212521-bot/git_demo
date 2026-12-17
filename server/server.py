@@ -1,21 +1,36 @@
-"""TCP Server 生命週期、JSON 訊框收發與連線測試入口。"""
+"""TCP Server、玩家連線身分與遊戲請求分派。"""
 
 import argparse
 import logging
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from queue import Queue
 from threading import Event, Lock, Thread
+from typing import Protocol, cast
 
-from common.constants import DEFAULT_HOST, DEFAULT_PORT
-from common.protocol import Message, MessageDecoder, encode_message
+from common.constants import DEFAULT_HOST, DEFAULT_PORT, MAX_NAME_LENGTH, MAX_PLAYERS
+from common.protocol import FrameIssue, GameResult, Message, MessageDecoder, encode_message
 
 logger = logging.getLogger(__name__)
 _POLL_INTERVAL = 0.2
+_IO_TIMEOUT = 3.0
 _RECV_BYTES = 4096
 _FRAME_ERRORS = {
     "invalid_json": "訊框不是有效的 UTF-8 JSON",
     "invalid_message": "訊息封套格式有誤",
     "message_too_large": "訊框超過大小上限",
+}
+_REQUEST_FIELDS = {
+    "join": {"name": str},
+    "ready": {"ready": bool},
+    "start": {},
+    "play": {"round_id": int, "turn_id": int, "card_ids": list},
+    "challenge": {"round_id": int, "turn_id": int},
+    "leave": {},
+    "return_lobby": {},
+    "rule_query": {"rule_id": (str, type(None))},
+    "stats_query": {},
 }
 
 
@@ -31,8 +46,80 @@ def _demo_reply(request: Message) -> Message:
     if request["type"] == "rule_query" and request["payload"] == {"rule_id": None}:
         return Message(type="rule_result", request_id=request_id, payload={"items": []})
     return _error_reply(
-        request_id, "wrong_phase", "連線測試模式只處理 rule_id 為 null 的規則查詢"
+        request_id, "wrong_phase", "目前為連線測試模式"
     )
+
+
+class GameCore(Protocol):
+    """B 組員的 Game 只需符合這兩個方法，即可由 Server 注入使用。"""
+
+    def handle(self, player_id: str | None, request: Message) -> GameResult: ...
+
+    def disconnect(self, player_id: str) -> GameResult | None: ...
+
+
+class _DemoGame:
+    """命令列驗收用的最小替身，涵蓋加入、離開與空規則清單。"""
+
+    def __init__(self, reply: Callable[[Message], Message]) -> None:
+        self._reply = reply
+        self._players: set[str] = set()
+        self._next_player = 1
+
+    def handle(self, player_id: str | None, request: Message) -> GameResult:
+        request_id = request["request_id"]
+        if request["type"] == "join":
+            if player_id is not None:
+                reply = _error_reply(request_id, "already_joined", "這條連線已加入")
+            elif len(self._players) >= MAX_PLAYERS:
+                reply = _error_reply(request_id, "room_full", "房間已滿")
+            else:
+                player_id = f"p{self._next_player}"
+                self._next_player += 1
+                self._players.add(player_id)
+                reply = Message(type="ack", request_id=request_id, payload={"player_id": player_id})
+        elif request["type"] == "leave":
+            if player_id is None:
+                reply = _error_reply(request_id, "not_joined", "這條連線尚未加入")
+            else:
+                self.disconnect(player_id)
+                reply = Message(type="ack", request_id=request_id, payload={})
+        else:
+            reply = self._reply(request)
+        return GameResult(reply=reply, public_messages=[], private_messages={})
+
+    def disconnect(self, player_id: str) -> None:
+        self._players.discard(player_id)
+
+
+@dataclass(eq=False)
+class _Connection:
+    socket: socket.socket
+    address: tuple[str, int]
+    closing: Event = field(default_factory=Event)
+    # 身分和請求編號由遊戲執行緒獨自讀寫。網路位址不作為玩家身分。
+    player_id: str | None = None
+    last_request_id: int = 0
+
+
+def _valid_payload(message_type: str, payload: Mapping[str, object]) -> bool:
+    fields = _REQUEST_FIELDS[message_type]
+    if payload.keys() != fields.keys():
+        return False
+    for name, expected in fields.items():
+        value = payload[name]
+        if expected is int:
+            if type(value) is not int or value < 1:
+                return False
+        elif not isinstance(value, expected):
+            return False
+
+    if message_type == "join":
+        return 1 <= len(cast(str, payload["name"]).strip()) <= MAX_NAME_LENGTH
+    if message_type == "play":
+        # 牌數、重複牌與所有權由核心以 invalid_cards 判定。
+        return all(isinstance(card_id, str) for card_id in cast(list[object], payload["card_ids"]))
+    return True
 
 
 class TCPServer:
@@ -43,16 +130,23 @@ class TCPServer:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         *,
-        reply: Callable[[Message], Message] = _demo_reply,
+        game: GameCore | None = None,
+        reply: Callable[[Message], Message] | None = None,
     ) -> None:
+        if game is not None and reply is not None:
+            raise ValueError("請擇一提供 game 或測試用的 reply")
         self._host = host
         self._port = port
-        self._reply = reply
+        self._game = game if game is not None else _DemoGame(reply or _demo_reply)
         self._stopping = Event()
         self._lifecycle_lock = Lock()
         self._clients_lock = Lock()
-        self._clients: dict[socket.socket, Thread] = {}
+        self._clients: dict[_Connection, Thread] = {}
+        self._players: dict[str, _Connection] = {}
+        # 事件內的 None 代表該連線離線。整筆 None 用來停止遊戲執行緒。
+        self._events: Queue[tuple[_Connection, Message | FrameIssue | None] | None] = Queue()
         self._accept_thread: Thread | None = None
+        self._game_thread: Thread | None = None
         self._accept_error: OSError | None = None
 
     def start(self) -> tuple[str, int]:
@@ -73,15 +167,23 @@ class TCPServer:
                 # 讓接受執行緒定期檢查停止事件，並由它自己關閉監聽 Socket。
                 listener.settimeout(_POLL_INTERVAL)
                 address = listener.getsockname()
+                game_thread = Thread(target=self._dispatch_events, name="tcp-game")
                 accept_thread = Thread(
                     target=self._accept_clients, args=(listener,), name="tcp-accept"
                 )
-                accept_thread.start()
+                game_thread.start()
+                try:
+                    accept_thread.start()
+                except BaseException:
+                    self._events.put(None)
+                    game_thread.join()
+                    raise
             except BaseException:
                 listener.close()
                 raise
 
             self._accept_thread = accept_thread
+            self._game_thread = game_thread
             logger.info("伺服器開始監聽 %s:%s", *address)
             return address
 
@@ -109,15 +211,20 @@ class TCPServer:
             with self._clients_lock:
                 clients = list(self._clients.items())
 
-            for connection, _ in clients:
+            for client, _ in clients:
                 try:
-                    connection.shutdown(socket.SHUT_RDWR)
+                    client.socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     # 用戶端可能已離線，接收執行緒會完成自己的清理。
                     pass
             for _, worker in clients:
                 worker.join()
 
+            # 接收執行緒全部排入離線事件後，才讓遊戲執行緒退出佇列。
+            self._events.put(None)
+            if self._game_thread is not None:
+                self._game_thread.join()
+                self._game_thread = None
             self._accept_thread = None
             logger.info("伺服器已停止")
 
@@ -139,60 +246,142 @@ class TCPServer:
             self._stopping.set()
 
     def _start_receiver(self, connection: socket.socket, address: tuple[str, int]) -> None:
-        worker = Thread(target=self._receive, args=(connection, address), name="tcp-recv")
+        client = _Connection(connection, address)
+        worker = Thread(target=self._receive, args=(client,), name="tcp-recv")
         try:
-            connection.setblocking(True)
+            # 共用 Socket 逾時也限制 sendall，避免單一用戶端阻塞遊戲佇列。
+            connection.settimeout(_IO_TIMEOUT)
             with self._clients_lock:
-                self._clients[connection] = worker
+                self._clients[client] = worker
                 worker.start()
         except (OSError, RuntimeError) as exc:
             connection.close()
             with self._clients_lock:
-                self._clients.pop(connection, None)
+                self._clients.pop(client, None)
             logger.warning("無法啟動 %s:%s 的接收執行緒：%s", *address, exc)
 
-    def _receive(self, connection: socket.socket, address: tuple[str, int]) -> None:
+    def _receive(self, client: _Connection) -> None:
         # TCP 的 recv() 邊界由系統決定。每條連線用自己的解碼器保存殘段。
         decoder = MessageDecoder()
         try:
-            with connection:
-                logger.info("接受連線 %s:%s", *address)
-                while not self._stopping.is_set():
-                    chunk = connection.recv(_RECV_BYTES)
-                    if not chunk:
-                        if decoder.finish() is not None and not self._stopping.is_set():
-                            logger.warning("連線 %s:%s 在未完成訊框時收到 EOF", *address)
-                        break
-                    for item in decoder.feed(chunk):
-                        if "code" in item:
-                            code = item["code"]
-                            logger.warning("連線 %s:%s 收到訊框錯誤 %s", *address, code)
-                            response = _error_reply(
-                                item["request_id"], code, _FRAME_ERRORS[code]
-                            )
-                            connection.sendall(encode_message(response))
-                            if item["fatal"]:
-                                return
-                            continue
-
-                        request_id = item["request_id"]
-                        if request_id is None or request_id < 1:
-                            response = _error_reply(
-                                None, "invalid_message", "請求編號必須是正整數"
-                            )
-                        else:
-                            # 測試回覆函式無共享遊戲狀態。接入 Game 時，請求及斷線
-                            # 事件須排入同一條佇列，由單一遊戲流程處理。
-                            response = self._reply(item)
-                        # 只有本連線的接收執行緒寫入這個 Socket，回覆順序與請求一致。
-                        connection.sendall(encode_message(response))
+            logger.info("接受連線 %s:%s", *client.address)
+            while not self._stopping.is_set() and not client.closing.is_set():
+                try:
+                    chunk = client.socket.recv(_RECV_BYTES)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    if decoder.finish() is not None and not self._stopping.is_set():
+                        if not client.closing.is_set():
+                            logger.warning("連線 %s:%s 在未完成訊框時收到 EOF", *client.address)
+                    break
+                for item in decoder.feed(chunk):
+                    self._events.put((client, item))
+                    if "code" in item and item["fatal"]:
+                        return
         except OSError as exc:
-            if not self._stopping.is_set():
-                logger.warning("連線接收失敗 %s:%s：%s", *address, exc)
+            if not self._stopping.is_set() and not client.closing.is_set():
+                logger.warning("連線接收失敗 %s:%s：%s", *client.address, exc)
         finally:
-            logger.info("連線已關閉 %s:%s", *address)
+            # 排在已收請求後面，保留對方半關閉送出方向時的回覆機會。
+            self._events.put((client, None))
             with self._clients_lock:
-                self._clients.pop(connection, None)
+                self._clients.pop(client, None)
+
+    def _dispatch_events(self) -> None:
+        while (event := self._events.get()) is not None:
+            client, item = event
+            if item is None:
+                if not client.closing.is_set():
+                    self._disconnect(client)
+                # 收到離線事件時，接收執行緒已結束 recv()，可以釋放 Socket。
+                try:
+                    client.socket.close()
+                except OSError as exc:
+                    logger.warning("連線 %s:%s 關閉失敗：%s", *client.address, type(exc).__name__)
+                logger.info("連線已關閉 %s:%s", *client.address)
+                continue
+            if self._stopping.is_set() or client.closing.is_set():
+                continue
+
+            try:
+                if "code" in item:
+                    code = item["code"]
+                    logger.warning("連線 %s:%s 收到訊框錯誤 %s", *client.address, code)
+                    response = _error_reply(item["request_id"], code, _FRAME_ERRORS[code])
+                    close_after_reply = item["fatal"]
+                else:
+                    response, close_after_reply = self._dispatch_request(client, item)
+
+                # 遊戲執行緒是所有 Socket 的唯一寫入者。
+                client.socket.sendall(encode_message(response))
+                if close_after_reply:
+                    self._disconnect(client)
+            except Exception as exc:
+                logger.warning("連線 %s:%s 處理失敗：%s", *client.address, type(exc).__name__)
+                self._disconnect(client)
+
+    def _dispatch_request(self, client: _Connection, request: Message) -> tuple[Message, bool]:
+        request_id = request["request_id"]
+        message_type = request["type"]
+        if request_id is None or request_id < 1:
+            return _error_reply(None, "invalid_message", "請求編號必須是正整數"), False
+        if request_id <= client.last_request_id:
+            return _error_reply(request_id, "duplicate_request", "請求編號必須遞增"), False
+        if message_type not in _REQUEST_FIELDS:
+            return _error_reply(request_id, "unknown_type", "未知請求類型"), False
+        if not _valid_payload(message_type, request["payload"]):
+            return _error_reply(request_id, "invalid_message", "請求欄位或值格式有誤"), False
+
+        # 通過網路層驗證即消耗編號。核心拒絕後重送同號也不會再次執行。
+        client.last_request_id = request_id
+        if message_type == "join":
+            name = cast(str, request["payload"]["name"])
+            request = Message(type=message_type, request_id=request_id, payload={"name": name.strip()})
+        result = self._game.handle(client.player_id, request)
+        response = result["reply"]
+        if response is None or response["request_id"] != request_id:
+            raise ValueError("核心回覆必須帶有原請求的編號")
+        if response["type"] not in {"ack", "error", "rule_result", "stats_result"}:
+            raise ValueError("核心回傳了無效的回覆類型")
+        # 本階段只轉發 reply。公開與私人推送的收件人和順序留給下一階段。
+        if response["type"] == "ack":
+            if message_type == "join":
+                player_id = response["payload"].get("player_id")
+                if (
+                    client.player_id is not None
+                    or not isinstance(player_id, str)
+                    or not player_id
+                    or player_id in self._players
+                ):
+                    raise ValueError("核心回傳的玩家身分無法綁定")
+                client.player_id = player_id
+                self._players[player_id] = client
+            elif message_type == "leave":
+                # 核心已處理離開，先解除身分；送出 ACK 後再終止 Socket。
+                self._remove_player(client)
+                return response, True
+        return response, False
+
+    def _remove_player(self, client: _Connection) -> str | None:
+        player_id = client.player_id
+        if player_id is not None:
+            del self._players[player_id]
+            client.player_id = None
+        return player_id
+
+    def _disconnect(self, client: _Connection) -> None:
+        client.closing.set()
+        player_id = self._remove_player(client)
+        try:
+            client.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        if player_id is not None:
+            try:
+                self._game.disconnect(player_id)
+            except Exception as exc:
+                logger.warning("核心斷線清理失敗：%s", type(exc).__name__)
 
 
 def main() -> int:

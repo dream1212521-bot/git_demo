@@ -4,10 +4,11 @@ import select
 import socket
 import unittest
 from queue import Queue
+from threading import Thread, current_thread
 
 from client.network import ClientNetwork
 from common.constants import DEFAULT_HOST, MAX_FRAME_BYTES
-from common.protocol import Message, MessageDecoder, NetworkEvent, encode_message
+from common.protocol import GameResult, Message, MessageDecoder, NetworkEvent, encode_message
 from server.server import TCPServer
 
 _TIMEOUT = 5.0
@@ -22,6 +23,22 @@ def _rule_reply(request: Message) -> Message:
     )
 
 
+def _read_wire_messages(client: socket.socket, count: int) -> list[Message]:
+    decoder = MessageDecoder()
+    messages: list[Message] = []
+    while len(messages) < count:
+        chunk = client.recv(4096)
+        if not chunk:
+            raise AssertionError("收到完整回覆前，伺服器已關閉連線")
+        for item in decoder.feed(chunk):
+            if "code" in item:
+                raise AssertionError(f"伺服器送出無法解碼的訊框：{item}")
+            messages.append(item)
+    if len(messages) != count:
+        raise AssertionError("收到的回覆數量不符預期")
+    return messages
+
+
 class ObservedServer(TCPServer):
     """讓測試等到接收執行緒真的啟動，避免用固定睡眠推測時序。"""
 
@@ -29,9 +46,9 @@ class ObservedServer(TCPServer):
         super().__init__(DEFAULT_HOST, 0, reply=_rule_reply)
         self.accepted: Queue[tuple[str, int]] = Queue()
 
-    def _receive(self, connection: socket.socket, address: tuple[str, int]) -> None:
+    def _start_receiver(self, connection: socket.socket, address: tuple[str, int]) -> None:
+        super()._start_receiver(connection, address)
         self.accepted.put(address)
-        super()._receive(connection, address)
 
 
 class ServerLifecycleTests(unittest.TestCase):
@@ -114,19 +131,6 @@ class MessageExchangeTests(unittest.TestCase):
         expected = _rule_reply(request)
         self.assertEqual(event, {"kind": "message", "message": expected})
 
-    def read_wire_messages(self, client: socket.socket, count: int) -> list[Message]:
-        decoder = MessageDecoder()
-        messages: list[Message] = []
-        while len(messages) < count:
-            chunk = client.recv(4096)
-            self.assertTrue(chunk, "收到完整回覆前，伺服器已關閉連線")
-            for item in decoder.feed(chunk):
-                if "code" in item:
-                    self.fail(f"伺服器送出無法解碼的訊框：{item}")
-                messages.append(item)
-        self.assertEqual(len(messages), count)
-        return messages
-
     def test_two_clients_receive_only_their_own_replies_in_order(self) -> None:
         first, second = self.new_client(), self.new_client()
         for client in (first, second):
@@ -155,7 +159,7 @@ class MessageExchangeTests(unittest.TestCase):
         with socket.create_connection(self.address, timeout=_TIMEOUT) as client:
             client.sendall(first[:split])
             client.sendall(first[split:] + b"{\n" + bad_envelope + second)
-            replies = self.read_wire_messages(client, 4)
+            replies = _read_wire_messages(client, 4)
         self.assertEqual(replies[0], _rule_reply(requests[0]))
         self.assertEqual(replies[1]["type"], "error")
         self.assertIsNone(replies[1]["request_id"])
@@ -171,7 +175,7 @@ class MessageExchangeTests(unittest.TestCase):
         self.next_event(healthy, "connected")
         with socket.create_connection(self.address, timeout=_TIMEOUT) as oversized:
             oversized.sendall(b" " * (MAX_FRAME_BYTES + 1))
-            (reply,) = self.read_wire_messages(oversized, 1)
+            (reply,) = _read_wire_messages(oversized, 1)
             self.assertEqual(reply["type"], "error")
             self.assertIsNone(reply["request_id"])
             self.assertEqual(reply["payload"]["code"], "message_too_large")
@@ -212,6 +216,141 @@ class MessageExchangeTests(unittest.TestCase):
             idle.bind((DEFAULT_HOST, 0))
             client.connect(*idle.getsockname())
             self.next_event(client, "connect_failed")
+
+
+class RecordingGame:
+    """紀錄核心收到的參數與執行緒，讓測試驗證身分和事件次序。"""
+
+    def __init__(self) -> None:
+        self.calls: Queue[tuple[Thread, str | None, Message | None]] = Queue()
+        self.next_player = 1
+
+    def handle(self, player_id: str | None, request: Message) -> GameResult:
+        self.calls.put((current_thread(), player_id, request))
+        message_type = request["type"]
+        request_id = request["request_id"]
+        if message_type == "rule_query":
+            reply = _rule_reply(request)
+        elif message_type == "join" and request["payload"]["name"] != "拒絕":
+            reply = Message(type="ack", request_id=request_id, payload={"player_id": f"p{self.next_player}"})
+            self.next_player += 1
+        elif player_id is None:
+            reply = Message(type="error", request_id=request_id, payload={"code": "not_joined", "message": "測試拒絕"})
+        else:
+            reply = Message(type="ack", request_id=request_id, payload={})
+        return GameResult(reply=reply, public_messages=[], private_messages={})
+
+    def disconnect(self, player_id: str) -> None:
+        self.calls.put((current_thread(), player_id, None))
+
+
+class GameDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.game = RecordingGame()
+        self.server = TCPServer(DEFAULT_HOST, 0, game=self.game)
+        self.addCleanup(self.server.close)
+        self.address = self.server.start()
+
+    def connect_client(self) -> socket.socket:
+        client = socket.create_connection(self.address, timeout=_TIMEOUT)
+        self.addCleanup(client.close)
+        return client
+
+    def send(self, client: socket.socket, message_type: str, request_id: int, **payload: object) -> Message:
+        client.sendall(encode_message(Message(type=message_type, request_id=request_id, payload=payload)))
+        (reply,) = _read_wire_messages(client, 1)
+        self.assertEqual(reply["request_id"], request_id)
+        return reply
+
+    def next_call(self, player_id: str | None, request_type: str | None) -> Thread:
+        thread, actual_id, request = self.game.calls.get(timeout=_TIMEOUT)
+        self.assertEqual(actual_id, player_id)
+        self.assertEqual(request["type"] if request is not None else None, request_type)
+        return thread
+
+    def test_two_clients_use_socket_identity_and_one_game_thread(self) -> None:
+        first, second = self.connect_client(), self.connect_client()
+        self.assertEqual(self.send(first, "join", 1, name=" 小青 ")["payload"], {"player_id": "p1"})
+        self.assertEqual(self.send(second, "join", 1, name="小林")["payload"], {"player_id": "p2"})
+        thread, player_id, request = self.game.calls.get(timeout=_TIMEOUT)
+        self.assertIsNone(player_id)
+        self.assertEqual(request, Message(type="join", request_id=1, payload={"name": "小青"}))
+        self.assertIs(self.next_call(None, "join"), thread)
+
+        forged = self.send(second, "ready", 2, ready=True, player_id="p1")
+        self.assertEqual(forged["payload"]["code"], "invalid_message")
+        self.assertEqual(self.send(second, "ready", 2, ready=True)["type"], "ack")
+        self.assertEqual(self.send(first, "ready", 2, ready=True)["type"], "ack")
+        self.assertIs(self.next_call("p2", "ready"), thread)
+        self.assertIs(self.next_call("p1", "ready"), thread)
+
+    def test_invalid_unknown_and_duplicate_requests_do_not_reach_core(self) -> None:
+        client = self.connect_client()
+        self.assertEqual(self.send(client, "ready", 1, ready=True)["payload"]["code"], "not_joined")
+        thread = self.next_call(None, "ready")
+        cases = (
+            ("rule_query", 1, {"rule_id": None}, "duplicate_request"),
+            ("mystery", 2, {}, "unknown_type"),
+            ("play", 2, {"round_id": True, "turn_id": 2, "card_ids": ["c1"]}, "invalid_message"),
+            ("play", 2, {"round_id": 1, "turn_id": 2, "card_ids": [12]}, "invalid_message"),
+        )
+        for kind, number, payload, expected in cases:
+            with self.subTest(kind=kind, payload=payload):
+                self.assertEqual(self.send(client, kind, number, **payload)["payload"]["code"], expected)
+        client.sendall(b'{"type":"rule_query","request_id":0,"payload":{"rule_id":null}}\n')
+        (invalid,) = _read_wire_messages(client, 1)
+        self.assertIsNone(invalid["request_id"])
+        self.assertEqual(invalid["payload"]["code"], "invalid_message")
+
+        self.assertEqual(self.send(client, "rule_query", 2, rule_id=None)["type"], "rule_result")
+        self.assertIs(self.next_call(None, "rule_query"), thread)
+        self.assertEqual(self.send(client, "rule_query", 1, rule_id=None)["payload"]["code"], "duplicate_request")
+        self.assertTrue(self.game.calls.empty())
+
+    def test_join_error_keeps_connection_unbound_and_leave_ack_precedes_eof(self) -> None:
+        client = self.connect_client()
+        self.assertEqual(self.send(client, "join", 1, name="拒絕")["type"], "error")
+        thread = self.next_call(None, "join")
+        self.assertEqual(self.send(client, "join", 2, name="小青")["type"], "ack")
+        self.assertIs(self.next_call(None, "join"), thread)
+
+        self.assertEqual(self.send(client, "leave", 3)["type"], "ack")
+        self.assertEqual(client.recv(1), b"")
+        self.assertIs(self.next_call("p1", "leave"), thread)
+        self.server.close()
+        self.assertTrue(self.game.calls.empty())
+
+    def test_half_close_delivers_pending_reply_then_disconnects_on_same_thread(self) -> None:
+        client = self.connect_client()
+        self.assertEqual(self.send(client, "join", 1, name="小青")["type"], "ack")
+        thread = self.next_call(None, "join")
+        request = Message(type="ready", request_id=2, payload={"ready": True})
+        client.sendall(encode_message(request))
+        client.shutdown(socket.SHUT_WR)
+        (reply,) = _read_wire_messages(client, 1)
+        self.assertEqual(reply, Message(type="ack", request_id=2, payload={}))
+        self.assertEqual(client.recv(1), b"")
+        self.assertIs(self.next_call("p1", "ready"), thread)
+        self.assertIs(self.next_call("p1", None), thread)
+        self.server.close()
+        self.assertTrue(self.game.calls.empty())
+
+    def test_server_stop_cleans_up_joined_players(self) -> None:
+        first, second = self.connect_client(), self.connect_client()
+        self.send(first, "join", 1, name="小青")
+        self.send(second, "join", 1, name="小林")
+        thread = self.next_call(None, "join")
+        self.assertIs(self.next_call(None, "join"), thread)
+        self.server.close()
+
+        disconnected = set()
+        for _ in range(2):
+            actual_thread, player_id, request = self.game.calls.get(timeout=_TIMEOUT)
+            self.assertIs(actual_thread, thread)
+            self.assertIsNone(request)
+            disconnected.add(player_id)
+        self.assertEqual(disconnected, {"p1", "p2"})
+        self.assertTrue(self.game.calls.empty())
 
 
 if __name__ == "__main__":
