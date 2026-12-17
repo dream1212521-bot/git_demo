@@ -43,7 +43,7 @@
 
 三個功能分支使用同一份通訊協定與模組介面。開發時從 Repository 根目錄執行 Python 模組，個別模組的啟動方式會隨實作補上。
 
-git_demo/
+```git_demo/
 ├── server/
 │   ├── __init__.py
 │   ├── server.py
@@ -86,7 +86,7 @@ git_demo/
 ├── requirements.txt
 ├── .gitignore
 └── example.py
-
+```
 
 ## 三人分工與開發責任
 
