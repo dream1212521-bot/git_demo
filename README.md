@@ -6,7 +6,12 @@
 
 ## 開發狀態
 
-目前處於共同基礎架構階段。後續依序建立專題規格、通訊協定與模組介面，再開發網路、遊戲核心與 GUI，最後整合測試。
+A 組員的網路通訊模組已完成獨立驗收，可交付 B、C 組員開始串接。程式基準為 `feature/network@99f6cb0`。宿舍 Windows 的 41 項自動化測試、`127.0.0.1` 及本機網卡 IPv4 的單機多程序 TCP 驗收均已通過。跨實體電腦 LAN、正式 Game 與 GUI 整合待驗收。
+
+- [A 網路架構與 B、C 串接指南](docs/DEVELOPMENT.md#a-網路模組交接)
+- [A 網路驗收與四人 Demo 操作](docs/TEST_PLAN.md#a-網路模組驗收與四人-demo)
+- [A 第一至第六階段實際驗收紀錄](docs/PROGRESS.md#a-網路模組交付紀錄)
+- [通訊協定 v0.1](docs/PROTOCOL.md)
 
 ## 技術方向
 

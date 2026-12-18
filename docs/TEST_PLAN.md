@@ -10,7 +10,7 @@ python -m compileall -q server client common tests
 python -m unittest discover -s tests -v
 ```
 
-目前共同基準預期是 `Ran 0 tests`。Python 3.13 未找到測試時可能回傳結束碼 5，請接著執行下方的前置檢查。各分支測試加入後，記錄實際執行數、失敗項目與結果。
+最初的共同前置基準預期是 `Ran 0 tests`。Python 3.13 未找到測試時可能回傳結束碼 5，請接著執行下方的前置檢查。各分支測試加入後，記錄實際執行數、失敗項目與結果。A 網路交付基準的預期結果見本頁的 [A 網路模組驗收與四人 Demo](#a-網路模組驗收與四人-demo)。
 
 再執行以下檢查。成功時應顯示 `Shared preflight OK (3 JSON examples)`。
 
@@ -80,3 +80,59 @@ print("Shared preflight OK (3 JSON examples)")
 測試檔完成後，可依分支執行 `python -m unittest tests.test_protocol tests.test_network -v` 或 `python -m unittest tests.test_deck tests.test_game -v`。整合測試開始前先確認各測試檔已合入。
 
 每次記錄日期、分支、提交、Python 版本、測試指令、實際測試數與結果。連線與 GUI 個案另外記錄玩家人數及環境。
+
+## A 網路模組驗收與四人 Demo
+
+基準為 `feature/network@99f6cb0`。以下命令在專案根目錄執行。實際執行結果見 [A 網路模組交付紀錄](PROGRESS.md#a-網路模組交付紀錄)。
+
+### 本機回歸與多程序驗收
+
+```powershell
+git status --short --branch
+git rev-parse --short HEAD
+python --version
+python -m compileall -q server client common tests
+python -m unittest discover -s tests -v --durations 8
+python -m tests.network_multiprocess
+```
+
+- 自動化測試預期 `Ran 41 tests`、`OK`。慢速 Client 測試須觸發真實 Socket `TimeoutError`，並驗證正常 Client 收到離線更新且仍能查詢。重跑時可用下方單項指令保留耗時。
+- 多程序驗收會列出一個 Server 與四個 Client 的不同 PID。另開第五個 Client 驗證滿房，再驗證正常離開、強制終止一個 Client 程序、重連、同版本公私訊息、格式錯誤隔離與同埠重啟。預期出現 `四人狀態與私人手牌通過，版本 13` 及 `單機多程序 TCP 驗收 OK`。
+
+```powershell
+python -m unittest tests.test_network_acceptance.NetworkAcceptanceTests.test_nonreading_client_times_out_and_healthy_client_continues -v --durations 0
+ipconfig
+$localIp = Read-Host "輸入本機網卡的實際 IPv4"
+python -m tests.network_multiprocess --ipv4 $localIp
+```
+
+加上 `--ipv4` 後會先跑 `127.0.0.1`，再跑同機網卡 IPv4，預期各有一行 `單機多程序 TCP 驗收 OK`。測試程式先由作業系統分配測試埠，再驗證同埠重啟。此結果記為單機網卡驗收。跨實體電腦須用另一台裝置連入 Server 的 IPv4，另記錄兩台設備的實際結果。[Microsoft `ipconfig` 文件](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig)
+
+### 報告主流程
+
+使用 `127.0.0.1`，按以下順序在專案根目錄的 VS Code 終端機操作。Demo 套用 `tests/network_demo.py` 的 `DemoGame`，發牌內容與狀態由測試情境提供。`ready` 可驗證請求、ACK 及新快照，展示快照仍使用固定的準備值。`start` 產生固定測試手牌，`rule` 回傳空規則清單。真正的準備條件、牌權及規則清單待正式 Game 整合。
+
+1. 第一個終端機啟動 Server。等待 `伺服器開始監聽 127.0.0.1:1060`。
+
+   ```powershell
+   python -m tests.network_demo server --host 127.0.0.1 --port 1060
+   ```
+
+2. 另開四個終端機，各執行一次下列命令。每個視窗應顯示自己的 PID 與 `connected`。
+
+   ```powershell
+   python -m tests.network_demo client --host 127.0.0.1 --port 1060
+   ```
+
+3. 依 A、B、C、D 的順序在各 Client 的輸入列鍵入 `join A`、`join B`、`join C`、`join D`。每次等到該 Client 收到 `ack` 再操作下一個終端機。全新 Server 上應分別取得 `p1`、`p2`、`p3`、`p4`。四個視窗最後應看到相同的 `state v4 LOBBY` 和各自的空 `hand`。
+4. 四個 Client 各輸入一次 `ready`，確認各自收到 ACK。最後在 A 輸入 `start`。從全新 Server 依上述順序執行時，四個 Client 都應顯示 `state v9 PLAYER_TURN`，各自的 `hand.state_version` 都是 `9`，且只出現自己的 `p1-card`、`p2-card`、`p3-card` 或 `p4-card`。
+5. 任一 Client 輸入 `rule`，該 Client 應收到同號的 `rule_result`，其中 `items` 為空清單。再選一個 Client 輸入 `leave`，確認先見到 `ack` 再見到 `disconnected`，其餘 Client 看到更新的公開狀態和各自手牌。
+6. 在 Server 終端機按 `Ctrl+C`。仍連線的 Client 應收到 `disconnected`，Server 應輸出 `伺服器已停止`。各 Client 輸入 `quit` 關閉終端機內的展示程式。
+
+若要展示滿房和重新加入，另開一輪，在四人都加入且仍位於大廳時開啟第五個 Client。第五個輸入 `join E`，預期取得 `error`，`code` 為 `room_full`。讓一名玩家輸入 `leave`，同一個第五 Client 再送一次 `join E` 就能補位。若要讓原玩家重連，先釋出一個名額，再讓其輸入 `reconnect`，等到 `connected` 後重新 `join`。新連線的 `request_id` 從 `1` 開始，Server 重新分配玩家 ID。異常終止程序及同埠重啟可用多程序驗收指令展示。
+
+### 備用展示
+
+- 正式報告優先用宿舍演練通過的 `127.0.0.1`。若會場 Wi‑Fi 或網卡位址變動，仍沿用這組同機指令。
+- 終端機太多時，用一個終端機執行 `python -m tests.network_multiprocess`，展示 PID、四人快照及最終通過結果。
+- 事前在 Windows 保存完整驗收輸出與短錄影。若現場 Demo 無法完成，改播預演並明確標為預錄。若整合版 Game／GUI 尚未通過預演，使用命令列版本展示 A 的網路功能。
