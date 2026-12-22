@@ -18,6 +18,8 @@
 | --- | --- | --- |
 | `join` | `name: str`，可附 `room_id: str` | 未加入。暱稱去除首尾空白後 1～20 個字元。空房號建房，四位房號加入指定房間。省略房號進共用預設房。 |
 | `ready` | `ready: bool` | 已加入且在大廳。 |
+| `add_bot` | `{}` | 已加入。由 Game 驗證房主、大廳階段及可用座位。 |
+| `remove_bot` | `{}` | 已加入。由 Game 驗證房主、大廳階段及可移除的 Bot。 |
 | `start` | `{}` | 房主在大廳，玩家人數與準備狀態符合規格。 |
 | `play` | `round_id: int, turn_id: int, card_ids: list[str]` | 當前玩家，1～3 個互異的自有牌 ID。 |
 | `challenge` | `round_id: int, turn_id: int` | 當前玩家，且存在可質疑的上一手。 |
@@ -50,7 +52,7 @@
 - 省略 `room_id` 的舊版請求進入共用預設房，成功回覆只有 `player_id`。預設房無公開房號。`ClientNetwork.send("join", {"name": "小林", "room_id": ""})` 用於建房，指定 `"0000"` 則加入該房。GUI 透過 `NetworkEvent` 取得同號 `ack`，保存 `payload.room_id` 和 `payload.player_id`。
 - 格式錯誤回 `invalid_message`，未登記房號回 `room_not_found`，房號用完回 `room_limit`，核心工廠無法建立房間回 `room_unavailable`。房滿、開局及房主規則由核心判定，沿用 `room_full`、`wrong_phase` 等回覆。已入房連線再送 `join` 回 `already_joined`。格式驗證通過後即消耗請求編號，入房失敗重試須用新編號。
 - Server 依連線查房，每房獨立保存核心及玩家對照。同一 `player_id` 可出現在不同房。核心仍接收只有 `name` 的 `join`。公開狀態與私人手牌按來源房間分派，加入前仍可查詢規則。
-- 整合端用 `TCPServer(game_factory=...)` 提供每次建立獨立核心的工廠。單一 `game=` 只供舊版預設房使用。C 的 Drive 展示版使用平面封包與 `welcome`，正式串接須調整為本文件的 JSON 封套與同號 `ack`。`add_bot`、`remove_bot`、`is_bot` 及戰績隔離仍待共同確認。
+- 整合端用 `TCPServer(game_factory=...)` 提供每次建立獨立核心的工廠。單一 `game=` 只供舊版預設房使用。C 的 Drive 展示版使用平面封包與 `welcome`，正式串接須調整為本文件的 JSON 封套與同號 `ack`。正式多房戰績隔離仍待驗收。
 
 ## 房間生命週期與事件歸屬
 
@@ -58,7 +60,15 @@
 - 成功 `leave` 由核心處理一次，A 解除身分綁定、回覆 ACK 並關閉連線。EOF、Socket 寫入失敗及停機清理則在解除綁定後，對原房核心呼叫一次 `disconnect()`。房主轉移、淘汰及勝負由核心判定。
 - 最後一位真人解除綁定時移除編號房登記。既有離線清理由原房核心完成，清理結果只對仍在冊的來源房發布。共用預設房保留。重新加入已回收且尚未分配的房號回 `room_not_found`。
 - 已回收的房號可循環重用，工廠須建立新的 `Game`。伺服器比對房間實例是否仍為登記中的同一個物件，再發布 `state`、`reveal`、`hand` 或 `game_over`。舊連線的事件及已失效房間的推送不會轉交給同號新房。
-- 電腦玩家串接前須約定延遲事件攜帶房間實例識別、座位與回合資訊，並在執行前重新驗證。房間實例識別供伺服器使用，GUI 仍以 `join` ACK 取得的房號顯示。
+- 若未來啟用電腦玩家延遲排程，事件須攜帶房間實例識別、座位與回合資訊，並在執行前重新驗證。房間實例識別供伺服器使用，GUI 仍以 `join` ACK 取得的房號顯示。
+
+## 電腦玩家通訊
+
+- `add_bot`、`remove_bot` 只接受空物件 `payload`。A 只從 TCP 連線綁定取得來源房間與真人 ID。未加入回 `not_joined`，夾帶額外欄位回 `invalid_message`。核心接受時回同號 `ack`，拒絕時轉送同號 `error`。
+- Game 負責房主與大廳權限及四人上限。B 的 `fccd8d0` 在無指定目標時移除最後加入的 Bot，沒有 Bot 時回 `no_bot`。可能的規則錯誤包括 `not_host`、`wrong_phase`、`room_full` 及 `no_bot`。
+- 新版 `PublicPlayer.is_bot` 為布林值。A 可接受整份舊版快照皆省略 `is_bot`，或整份新版快照每個座位均帶布林 `is_bot`。混用兩種形狀、非布林值及白名單之外欄位會使該快照及同版本手牌略過。C 可用 `row.get("is_bot", False)` 顯示舊版資料。
+- Bot 是核心座位。A 只向同房已綁定真人連線寫入，手牌依真人 ID 及版本配對。最後一位真人離開時回收編號房，即使核心仍有 Bot。
+- 正式串接先採 B 的 `Game(auto_bots=True)`。B 可在同一次 `GameResult` 附上連續自動回合的公私事件，A 依版本分派，原請求只回覆一次。A 的延遲排程待另行約定。
 
 ## 快照與錯誤
 
@@ -74,7 +84,7 @@
 以下三行是三筆獨立封包。先用 `state` 和自己的 `hand` 建立畫面，再產生 `play`。
 
 ```jsonl
-{"type":"state","request_id":null,"payload":{"state_version":7,"phase":"PLAYER_TURN","round_id":2,"turn_id":5,"target_rank":"K","active_player_id":"p1","last_play":{"player_id":"p2","card_count":1},"players":[{"player_id":"p1","name":"小青","is_host":true,"ready":true,"connected":true,"alive":true,"card_count":5,"risk_stage":0},{"player_id":"p2","name":"小林","is_host":false,"ready":true,"connected":true,"alive":true,"card_count":4,"risk_stage":1}]}}
+{"type":"state","request_id":null,"payload":{"state_version":7,"phase":"PLAYER_TURN","round_id":2,"turn_id":5,"target_rank":"K","active_player_id":"p1","last_play":{"player_id":"p2","card_count":1},"players":[{"player_id":"p1","name":"小青","is_host":true,"ready":true,"connected":true,"alive":true,"card_count":5,"risk_stage":0,"is_bot":false},{"player_id":"p2","name":"小林","is_host":false,"ready":true,"connected":true,"alive":true,"card_count":4,"risk_stage":1,"is_bot":false}]}}
 {"type":"hand","request_id":null,"payload":{"state_version":7,"cards":[{"card_id":"c12","rank":"K"},{"card_id":"c02","rank":"A"},{"card_id":"c07","rank":"K"},{"card_id":"c18","rank":"Q"},{"card_id":"c20","rank":"JOKER"}]}}
 {"type":"play","request_id":4,"payload":{"round_id":2,"turn_id":5,"card_ids":["c12"]}}
 ```

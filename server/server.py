@@ -32,6 +32,8 @@ _FRAME_ERRORS = {
 _REQUEST_FIELDS = {
     "join": {"name": str},
     "ready": {"ready": bool},
+    "add_bot": {},
+    "remove_bot": {},
     "start": {},
     "play": {"round_id": int, "turn_id": int, "card_ids": list},
     "challenge": {"round_id": int, "turn_id": int},
@@ -49,6 +51,7 @@ _REVEAL_FIELDS = {
 _GAME_OVER_FIELDS = {"state_version", "winner_id", "rounds", "players"}
 _STATS_FIELDS = {"player_id", "games_played", "wins", "plays", "challenges", "challenges_won"}
 _SCALARS = (str, int, bool, type(None))
+_LEGACY_PLAYER_FIELDS = PublicPlayer.__required_keys__ - {"is_bot"}
 
 
 def _error_reply(request_id: int | None, code: str, text: str) -> Message:
@@ -169,12 +172,23 @@ def _matches_rows(value: object, fields: set[str] | frozenset[str]) -> bool:
     return isinstance(value, list) and all(_matches_fields(row, fields) for row in value)
 
 
+def _valid_public_players(value: object) -> bool:
+    # 每份快照沿用一套固定欄位。舊格式可省略 is_bot，新格式每個座位均須為布林值。
+    if _matches_rows(value, _LEGACY_PLAYER_FIELDS):
+        return True
+    return (
+        isinstance(value, list)
+        and _matches_rows(value, PublicPlayer.__required_keys__)
+        and all(type(row["is_bot"]) is bool for row in value)
+    )
+
+
 def _valid_push_payload(kind: str, payload: Mapping[str, object]) -> bool:
     # 檢查巢狀公開欄位，避免核心誤把手牌或隱藏欄位混入公開快照。
     if kind == "state":
         return (
             _matches_fields(payload, PublicState.__required_keys__, "last_play", "players")
-            and _matches_rows(payload["players"], PublicPlayer.__required_keys__)
+            and _valid_public_players(payload["players"])
             and (payload["last_play"] is None
                  or _matches_fields(payload["last_play"], LastPlay.__required_keys__))
         )
@@ -469,6 +483,10 @@ class TCPServer:
 
         # 通過網路層驗證即消耗編號。核心拒絕後重送同號也不會再次執行。
         client.last_request_id = request_id
+        if message_type in ("add_bot", "remove_bot") and (
+            client.room is None or client.player_id is None
+        ):
+            return _error_reply(request_id, "not_joined", "請先加入房間"), False, None
         room = client.room if client.room is not None else self._default_room
         if message_type == "join":
             if client.room is not None:

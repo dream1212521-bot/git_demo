@@ -219,3 +219,9 @@ def poll_network():
 GUI 整合至少驗證連線失敗、加入遭拒後再次加入、配對快照才可操作、正常離開、Server 斷線以及重新連線後舊事件已清空。
 
 放棄質疑以 `send_request("give_up", {"round_id": state["round_id"], "turn_id": state["turn_id"]})` 傳送。C 使用已配對的 `PLAYER_TURN` 快照。輪到自己、自己是唯一仍連線且存活的持牌者，且有他人的 `last_play` 時，畫面提供質疑與放棄。B 驗證所有操作。`connected=true` 且 `alive=false` 表示可觀戰。用 `risk_stage` 更新風險格，並在新回合換成同版本手牌。
+
+### 人機通訊交接
+
+- B 的 `fccd8d0` 以既有的 `Game.handle()` 接收 `add_bot` 與 `remove_bot`。正式整合先使用 `TCPServer(game_factory=Game)` 與 B 預設的 `auto_bots=True`。一個請求可回多個狀態版本，A 依版本分派且只送一份直接回覆。若將來改成 `auto_bots=False`，再約定 `pending_bot_turn()`、`execute_bot_turn()`、延遲時間、房間實例、回合檢查及停機取消。
+- C 在已加入的大廳以 `ClientNetwork.send("add_bot", {})` 或 `ClientNetwork.send("remove_bot", {})` 送出。按鈕可參考房主、階段及座位數。畫面以同號回覆和快照為準，從 `players` 讀取 `is_bot`，舊版缺欄位時可預設為 `False`。
+- C 的 Drive 展示版仍須改接 A 的 `payload`、`request_id`、同號 `ack` 和快照版本。B 目前允許房主直接開局，其餘真人須準備；第八階段共同草案曾提全員準備，正式整合前請 B、C 確認同一開局條件。

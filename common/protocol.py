@@ -33,6 +33,7 @@ class PublicPlayer(TypedDict):
     alive: bool
     card_count: int
     risk_stage: int
+    is_bot: bool
 
 
 class PublicState(TypedDict):

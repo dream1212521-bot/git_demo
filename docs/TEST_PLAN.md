@@ -83,6 +83,12 @@ print("Shared preflight OK (3 JSON examples)")
 
 第八階段 A 分支執行 `python -m unittest discover -s tests -v --durations 5`，預期 `Ran 46 tests`、`OK`。新增五項仍走真實 TCP，驗證 `give_up` 的核心分派、欄位及正整數限制、請求去重、核心錯誤回覆與同版本公私快照。正式核心的最終對決、免翻牌、重新發牌與結算另記錄。
 
+## 第十一階段　電腦玩家通訊驗收
+
+在 `feature/network` 執行 `python -m unittest tests.test_network_bots -v`，預期 7 項通過。完整探索預期 73 項通過，另重跑 `python -m tests.network_multiprocess`。Bot 測試使用替身透過真實 TCP 驗證請求、拒絕回覆、欄位驗證、同房同版本配對、真人收件、空房回收及停機。正式人機對局與 GUI 另行驗收。
+
+手動測試用 `python -m tests.test_network_bots --serve-demo` 作為 Server，另用 `python -m tests.network_demo client --host 127.0.0.1 --port 1060 --json` 開啟 Client。房主入房後輸入 `send add_bot {}` 或 `send remove_bot {}`，核對同號回覆及新版 `state.players[].is_bot`。使用另一真人連線測 `not_host`，並驗證另一房無推送。這個入口使用測試替身。
+
 ## A 網路模組驗收與四人 Demo
 
 基準為 `feature/network@99f6cb0`。以下命令在專案根目錄執行。實際執行結果見 [A 網路模組交付紀錄](PROGRESS.md#a-網路模組交付紀錄)。
