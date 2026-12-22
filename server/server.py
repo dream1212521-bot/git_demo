@@ -233,7 +233,7 @@ class TCPServer:
             self._game_factory = None
         self._default_room = _Room(None, game)
         self._rooms: dict[str, _Room] = {}
-        # 本階段保留已建立的房間，不回收或重用房號。
+        # 只在建房 ACK 成功送出後前進，並循環搜尋可用房號。
         self._next_room_number = 0
         self._stopping = Event()
         self._lifecycle_lock = Lock()
@@ -421,7 +421,7 @@ class TCPServer:
                 if room_id is not None and room_id not in self._rooms:
                     # 同一遊戲執行緒完成回覆後才公布新房。寫入失敗由下方解除綁定。
                     self._rooms[room_id] = client.room
-                    self._next_room_number += 1
+                    self._next_room_number = (int(room_id) + 1) % _MAX_NUMBERED_ROOMS
             disconnected = self._disconnect(client) if close_after_reply or not sent else None
             self._publish(result, disconnected)
 
@@ -435,7 +435,13 @@ class TCPServer:
             return room
         if self._game_factory is None:
             return _error_reply(request_id, "room_unavailable", "目前無法建立編號房間")
-        if self._next_room_number >= _MAX_NUMBERED_ROOMS:
+        # 房間表與起點由同一遊戲執行緒維護。最多檢查一輪，且滿房時不建立核心。
+        for offset in range(_MAX_NUMBERED_ROOMS):
+            number = (self._next_room_number + offset) % _MAX_NUMBERED_ROOMS
+            candidate = f"{number:0{_ROOM_ID_LENGTH}d}"
+            if candidate not in self._rooms:
+                break
+        else:
             return _error_reply(request_id, "room_limit", "四位數房號已用完")
         try:
             game = self._game_factory()
@@ -445,7 +451,7 @@ class TCPServer:
         if game is self._default_room.game or any(game is other.game for other in self._rooms.values()):
             logger.warning("遊戲核心工廠重複回傳既有實例")
             return _error_reply(request_id, "room_unavailable", "目前無法建立編號房間")
-        return _Room(f"{self._next_room_number:0{_ROOM_ID_LENGTH}d}", game)
+        return _Room(candidate, game)
 
     def _dispatch_request(
         self, client: _Connection, request: Message
@@ -519,6 +525,10 @@ class TCPServer:
         pending = deque(result for result in results if result is not None)
         while pending and not self._stopping.is_set():
             room, result = pending.popleft()
+            # 房號可重用。只有目前登記的同一個實例可以發布結果。
+            current = self._default_room if room.room_id is None else self._rooms.get(room.room_id)
+            if current is not room:
+                continue
             try:
                 failed = self._fan_out(room, result)
             except (KeyError, TypeError, AttributeError):
@@ -572,6 +582,10 @@ class TCPServer:
         del room.players[player_id]
         client.room = None
         client.player_id = None
+        room_id = room.room_id
+        if room_id is not None and not room.players and self._rooms.get(room_id) is room:
+            # 呼叫端仍可用回傳的房間完成該次離線通知。預設房不參與回收。
+            del self._rooms[room_id]
         return room, player_id
 
     def _disconnect(self, client: _Connection) -> _RoomUpdate | None:
