@@ -9,6 +9,8 @@ import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from weakref import WeakValueDictionary
 
 # 這是執行後才產生的本機戰績檔，不必上傳。規則問答另由 game.py 讀取 data/rules.json。
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "logs" / "game_stats.json"
@@ -33,9 +35,26 @@ def rates(row: dict) -> dict[str, float | None]:
 
 
 class Statistics:
-    """由 A 的單一遊戲執行緒呼叫。傳入 None 即可在測試中停用檔案讀寫。"""
+    """同一個 Server 行程內，共用相同戰績檔的房間也共用 ID 與統計。"""
+
+    # 各房只共用戰績，牌桌與手牌仍各自獨立。最後一房釋放後可從檔案重讀。
+    _rooms = WeakValueDictionary()
+    _rooms_lock = Lock()
+
+    @classmethod
+    def for_room(cls, path: str | Path | None):
+        if path is None:
+            return cls(None)  # 單元測試每桌各用一份記憶體，不寫硬碟。
+        key = Path(path).resolve()
+        with cls._rooms_lock:
+            stats = cls._rooms.get(key)
+            if stats is None:
+                stats = cls(key)
+                cls._rooms[key] = stats
+            return stats
 
     def __init__(self, path: str | Path | None = DEFAULT_PATH):
+        self._lock = Lock()
         self.path = Path(path) if path is not None else None
         # 全桌的總場次與總輪數各記一次。個人戰績則依玩家 ID 分開存放。
         self.games_total = 0
@@ -44,6 +63,14 @@ class Statistics:
         # 首次執行沒有檔案時直接使用上面的空白統計，等第一場結束再存檔。
         if self.path is not None and self.path.exists():
             self._load()
+        self._next_id = self.first_unused_id()
+
+    def allocate_id(self) -> str:
+        # 兩間房可能同時進人。取號及遞增要一起完成，不能各自從 p1 開始。
+        with self._lock:
+            pid = f"p{self._next_id}"
+            self._next_id += 1
+            return pid
 
     def _load(self) -> None:
         try:
@@ -77,6 +104,11 @@ class Statistics:
         return 1 + max((int(pid[1:]) for pid in self._players), default=0)
 
     def record(self, rounds: int, players: list[dict]) -> None:
+        # 每場只結算一次。鎖住更新和寫檔，避免兩間房同時結算時互相覆蓋。
+        with self._lock:
+            self._record_locked(rounds, players)
+
+    def _record_locked(self, rounds: int, players: list[dict]) -> None:
         # 四人玩完一場共三輪，總場次只加 1、總輪數加 3。這兩行必須放在玩家迴圈外。
         self.games_total += 1
         self.rounds_total += rounds
@@ -89,11 +121,12 @@ class Statistics:
             self._save()
 
     def query(self, player_id: str) -> dict:
-        # 只回覆全桌總計和查詢者自己的戰績。用 ** 展開計數器，讓回覆與內部字典分開。
-        return {
-            "games_total": self.games_total, "rounds_total": self.rounds_total,
-            "player": {"player_id": player_id, **self._players.get(player_id, _empty())},
-        }
+        # 真人與電腦各用自己的 ID，查詢時只送出累計總數與本人紀錄。
+        with self._lock:
+            return {
+                "games_total": self.games_total, "rounds_total": self.rounds_total,
+                "player": {"player_id": player_id, **self._players.get(player_id, _empty())},
+            }
 
     def _save(self) -> None:
         """同目錄暫存後原子替換，寫入失敗也不打斷勝負公告。"""

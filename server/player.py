@@ -28,10 +28,13 @@ class Player:
     challenges: int = 0
     challenges_won: int = 0
 
+    # 只有核心可建立電腦。電腦占一個有效座位，沒有 TCP 連線，也不能當房主。
+    is_bot: bool = False
+
     def reset(self, threshold: int = 0) -> None:
         """回大廳或整場重開時使用。新一輪只換手牌。"""
         # 開始新場時，保留身分和房主資格。仍連線的玩家即使上場被淘汰也能重新參加。
-        self.ready = False
+        self.ready = self.is_bot  # 再玩一局時電腦自動準備，真人重新選擇。
         self.alive = self.connected
         self.hand.clear()
         self.risk_stage = 0
@@ -54,11 +57,17 @@ class Player:
 
     def public(self) -> PublicPlayer:
         # 只列出能讓全桌知道的欄位。其他人能知道還剩幾張，卻看不到各張牌的內容。
-        return PublicPlayer(
+        row = PublicPlayer(
             player_id=self.player_id, name=self.name, is_host=self.is_host,
             ready=self.ready, connected=self.connected, alive=self.alive,
             card_count=len(self.hand), risk_stage=self.risk_stage,
         )
+
+        # A 的舊版協定逐一比對欄位。多傳一個欄位會讓整桌快照被捨棄。
+        # A 在共用 PublicPlayer 宣告 is_bot: bool 後，所有座位自動附上此欄位。
+        if "is_bot" in PublicPlayer.__required_keys__:
+            row["is_bot"] = self.is_bot
+        return row
 
     # Game._publish 會依玩家 ID 分開傳送私人手牌，版本號用來配對同一次的公開狀態。
     def private(self, version: int) -> PrivateHand:

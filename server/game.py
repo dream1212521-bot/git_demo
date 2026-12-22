@@ -2,7 +2,7 @@
 
 公開介面為 handle(player_id, request) 與 disconnect(player_id)。
 所有回傳值都是當下的快照。本模組不持有連線，不啟動執行緒，也不呼叫 GUI。
-玩法依規則書，加入、準備、回大廳與資料欄位依共用協定 v0.1。
+每間房使用一個 Game。房號和連線由 A 管理，房主可直接開始，其他真人須準備。
 
 測試指令（專案根目錄）
     python -m unittest -v tests.test_deck tests.test_game
@@ -11,7 +11,8 @@
     一輪只剩一名在線、存活且仍持牌的玩家時，該玩家不可跟牌。
     在 PLAYER_TURN 可從 players、last_play 與 active_player_id 判斷最終對決。
     核心接受 give_up 搭配 round_id、turn_id，放棄時更新狀態，不翻牌。
-    現行 A 的請求清單尚未開放 give_up。不能用 leave 代替，離開會直接淘汰。
+    放棄質疑用 give_up，不能用 leave 代替，離開會直接淘汰。
+    房主用 add_bot、remove_bot 和空 payload 增減電腦，A 需開放這兩種請求。
     只有質疑會推送 reveal，使用原輪次 ID 和結算後的新版本號。
 """
 
@@ -63,17 +64,40 @@ def _reply_only(reply: Message) -> GameResult:
     return GameResult(reply=reply, public_messages=[], private_messages={})
 
 
+def decide_bot_action(hand: Sequence[Card], target: TargetRank, last_count: int,
+                      duel: bool, rng: Random) -> list[str] | None:
+    """回傳要出的 Card ID，None 表示質疑。呼叫前必須確認電腦仍有手牌。"""
+    # 參考展示版的人機策略。最終對決不能再跟牌，電腦固定選擇抓謊。
+    if duel:
+        return None
+    matching = [c["card_id"] for c in hand if c["rank"] in (target, "JOKER")]
+    # 沒有上一手就只能出牌。有上一手時，張數與自己手上的真牌會影響質疑意願。
+    if last_count:
+        chance = 0.25
+        if last_count >= 3 or len(matching) >= 3:
+            chance = 0.65
+        elif last_count == 2:
+            chance = 0.38
+        if rng.random() < chance:
+            return None
+
+    # 多半優先出真牌；有時從整手牌選取，保留說謊機會。抽樣不重複。
+    choices = matching if matching and rng.random() < 0.72 else [c["card_id"] for c in hand]
+    count = min(len(choices), MAX_PLAY_CARDS, rng.choice((1, 1, 2)))
+    return rng.sample(choices, count)
+
+
 class Game:
     """一個實例對應一個房間。測試可指定亂數、發牌順序及暫存戰績的位置。"""
 
     def __init__(self, *, rng: Random | None = None,
                  deck_factory: Callable[[Random], Sequence[Card]] = new_deck,
-                 stats_path: str | Path | None = DEFAULT_PATH):
+                 stats_path: str | Path | None = DEFAULT_PATH, auto_bots: bool = True):
         # 正常開局使用系統亂數。測試時可以換成固定亂數及牌序，重現同一個局面。
         self._rng = rng if rng is not None else SystemRandom()
         self._deck_factory = deck_factory
-        self._stats = Statistics(stats_path)
-        self._next_id = self._stats.first_unused_id()
+        self._stats = Statistics.for_room(stats_path)
+        self.auto_bots = auto_bots
         # B-10：建立房間時讀取一次規則問答，之後查詢不用反覆開檔。
         # items 是問答清單。每題的 id 用來查找，question 和 answer 給用戶端顯示。
         rules = json.loads(RULES_FILE.read_text(encoding="utf-8"))
@@ -101,17 +125,19 @@ class Game:
         # player_id 由 A 根據連線提供。核心不採用玩家在請求內容裡自行填寫的身分。
         rid = request["request_id"]
         try:
-            return self._dispatch(player_id, request["type"], request["payload"], rid)
+            result = self._dispatch(player_id, request["type"], request["payload"], rid)
         except _Rejected as exc:
             return _reply_only(_message("error", {"code": exc.code, "message": str(exc)}, rid))
+
+        return self._advance_bots(result)
 
     def disconnect(self, player_id: str) -> GameResult | None:
         """與 leave 共用清理流程。重複通知、已離線或已移除的玩家不再次結算。"""
         player = self.players.get(player_id)
-        if player is None or not player.connected:
+        if player is None or player.is_bot or not player.connected:
             return None
         # 斷線通知沒有可以接收回覆的連線，因此傳入 None。其他在線玩家仍會收到新狀態。
-        return self._leave(player, None)
+        return self._advance_bots(self._leave(player, None))
 
     def _dispatch(self, pid: str | None, kind: str, data: Mapping[str, object],
                   rid: int | None) -> GameResult:
@@ -138,21 +164,30 @@ class Game:
             if not isinstance(name, str) or not 1 <= len(name.strip()) <= MAX_NAME_LENGTH:
                 raise _Rejected("invalid_message", "暱稱長度不符")
             # 只有通過所有加入條件才分配新 ID。桌上還沒有人時，第一位玩家自動成為房主。
-            pid = f"p{self._next_id}"
-            self._next_id += 1
+            pid = self._stats.allocate_id()
             self.players[pid] = Player(pid, name.strip(), is_host=not self.players)
             return self._publish(_message("ack", {"player_id": pid}, rid))
 
         # 其餘請求都必須來自已加入且仍連線的玩家。離線者可能仍暫存在座位表等候結算。
         player = self.players.get(pid) if pid is not None else None
-        if player is None or not player.connected:
+        if player is None or player.is_bot or not player.connected:
             raise _Rejected("not_joined", "請先加入大廳")
         ack = _message("ack", {}, rid)
         if kind == "stats_query":
             return _reply_only(_message("stats_result", self._stats.query(player.player_id), rid))
         if kind == "leave":
             return self._leave(player, ack)
-        if kind == "ready":
+        if kind in ("add_bot", "remove_bot"):
+            self._require_phase("LOBBY")
+            if not player.is_host:
+                raise _Rejected("not_host", "只有房主可以調整電腦玩家")
+            if data:
+                raise _Rejected("invalid_message", "電腦操作不需要額外欄位")
+            if kind == "add_bot":
+                self._add_bot()
+            else:
+                self._remove_bot()
+        elif kind == "ready":
             self._require_phase("LOBBY")
             ready = data.get("ready")
             if type(ready) is not bool:
@@ -176,11 +211,72 @@ class Game:
             if kind == "play":
                 self._play(player, data.get("card_ids"))
             else:
-                # give_up 是 PDF 的核心動作。A 的 v0.1 網路層尚未開放此請求。
                 return self._resolve(player, ack, give_up=kind == "give_up")
         else:
             raise _Rejected("unknown_type", "未知操作")
         return self._publish(ack)
+
+
+    # B-03：房主可在大廳調整席位。由 _dispatch 統一檢查權限和發布狀態。
+    def _add_bot(self) -> None:
+        if len(self.players) >= MAX_PLAYERS:
+            raise _Rejected("room_full", "真人與電腦合計最多四位")
+        # 即使真人已取名 AI_1，也能選到下一個未使用的名稱。判定身分只看 is_bot。
+        names = {p.name for p in self.players.values()}
+        number = 1
+        while f"AI_{number}" in names:
+            number += 1
+        pid = self._stats.allocate_id()
+        self.players[pid] = Player(pid, f"AI_{number}", is_bot=True, ready=True)
+
+    def _remove_bot(self) -> None:
+        # C 的大廳只有一顆移除按鈕，依加入順序從最後一台電腦開始移除。
+        for pid in reversed(self.players):
+            if self.players[pid].is_bot:
+                del self.players[pid]
+                return
+        raise _Rejected("no_bot", "目前沒有電腦玩家")
+
+    # B-05：每次只執行一位電腦的行動。傳回的三個值可供 A 安排延遲事件。
+    def pending_bot_turn(self) -> tuple[str, int, int] | None:
+        if self.phase != "PLAYER_TURN" or self.active_player_id is None:
+            return None
+        p = self.players[self.active_player_id]
+        if p.is_bot and p.alive and p.connected and p.hand:
+            return p.player_id, self.round_id, self.turn_id
+        return None
+
+    def execute_bot_turn(self, bot_id: str, round_id: int, turn_id: int) -> GameResult | None:
+        """僅供伺服器內部呼叫。過期或重複的事件直接忽略，不得從客戶端指定電腦身分。"""
+        if (type(round_id) is not int or type(turn_id) is not int or
+                self.pending_bot_turn() != (bot_id, round_id, turn_id)):
+            return None
+        bot = self.players[bot_id]
+        self._require_turn(bot, {"round_id": round_id, "turn_id": turn_id})
+        assert self.target_rank is not None
+        # 只交給決策函式自己的手牌與公開資訊，不交出上一手真牌或隱藏風險。
+        last_count = len(self._last.cards) if self._last else 0
+        ids = decide_bot_action(bot.hand, self.target_rank, last_count, self._duel(), self._rng)
+        if ids is None:
+            return self._resolve(bot, None, give_up=False)
+        self._play(bot, ids)
+        return self._publish(None)  # 電腦沒有發出網路請求，因此沒有私人 ack。
+
+    def _advance_bots(self, result: GameResult) -> GameResult:
+        """將連續電腦回合併入原請求的回傳值，交給 A 依版本順序發送。"""
+        # 若 A 選擇自行排程，建立 Game(auto_bots=False) 後再逐步呼叫 execute_bot_turn。
+        # 預設自動輪轉，沒有 sleep、額外執行緒或 TCP 相依。
+        if not self.auto_bots or not result["public_messages"]:
+            return result
+        while (turn := self.pending_bot_turn()) is not None:
+            step = self.execute_bot_turn(*turn)
+            if step is None:
+                break
+            # 保留每手的 state 和同版本 hand。原本的 ack 只回一次。
+            result["public_messages"].extend(step["public_messages"])
+            for pid, messages in step["private_messages"].items():
+                result["private_messages"].setdefault(pid, []).extend(messages)
+        return result
 
     def _require_phase(self, expected: Phase) -> None:
         if self.phase != expected:
@@ -212,8 +308,9 @@ class Game:
     def _start(self) -> None:
         if len(self.players) < MIN_PLAYERS:
             raise _Rejected("not_enough_players", "玩家人數不足")
-        if not all(p.ready for p in self.players.values()):
-            raise _Rejected("not_ready", "請所有玩家及房主準備完成")
+        # 房主按下「開始」即代表準備完成，電腦自動準備。其他真人仍可取消準備。
+        if any(not p.ready for p in self.players.values() if not p.is_host and not p.is_bot):
+            raise _Rejected("not_ready", "請等待其他真人玩家準備完成")
         # 整場開始才替每人抽出獨立的隱藏門檻。之後換輪只發牌，保留每人的風險進度。
         for player in self.players.values():
             player.reset(self._rng.randint(1, RISK_STAGES))
@@ -277,7 +374,7 @@ class Game:
         assert following is not None and following is not player
         self._turn(following)
 
-    def _resolve(self, caller: Player, ack: Message, *, give_up: bool) -> GameResult:
+    def _resolve(self, caller: Player, ack: Message | None, *, give_up: bool) -> GameResult:
         last = self._last
         # 沒有上一手、上一手是自己，或不在最終對決卻想放棄，都要在判定前退回。
         if last is None or last.player_id == caller.player_id:
@@ -328,9 +425,18 @@ class Game:
         if player.is_host:
             player.is_host = False
             # 房主離開後，由最早加入且仍連線的玩家接任。已淘汰的觀戰者仍能操作結算畫面。
-            successor = next((p for p in self.players.values() if p.connected), None)
+            successor = next((p for p in self.players.values() if p.connected and not p.is_bot), None)
             if successor is not None:
                 successor.is_host = True
+
+        # 最後一位真人離開就停止人機輪轉，交回空大廳給 A 回收。
+        # 對局中仍照離線規則計入戰績；若剩多台電腦，沒有唯一贏家。
+        if not any(p.connected and not p.is_bot for p in self.players.values()):
+            if self.phase == "PLAYER_TURN":
+                return self._finish(reply)
+            self.players.clear()
+            self._reset_lobby()
+            return self._publish(reply)
 
         if self.phase in ("LOBBY", "GAME_OVER"):
             # 大廳還沒開始計分，結算畫面則已寫完戰績。這兩個階段可以直接移除座位。
@@ -362,7 +468,8 @@ class Game:
         return self._publish(reply)
 
     def _finish(self, reply: Message | None, reveal: dict | None = None) -> GameResult:
-        winner = next((p.player_id for p in self.players.values() if p.alive), None)
+        survivors = [p.player_id for p in self.players.values() if p.alive]
+        winner = survivors[0] if len(survivors) == 1 else None
         # 先列出全部參賽者的單場成績，再清除離線座位。這樣中途離開的玩家也有參賽紀錄。
         rows = [p.match_stats(winner) for p in self.players.values()]
         self._stats.record(self.rounds, rows)
@@ -373,6 +480,8 @@ class Game:
         self._last = None
         self._remaining.clear()
         self.players = {pid: p for pid, p in self.players.items() if p.connected}
+        if not any(not p.is_bot for p in self.players.values()):
+            self.players.clear()
         for player in self.players.values():
             player.hand.clear()
         if not self.players:
@@ -409,6 +518,6 @@ class Game:
         # A 依玩家 ID 取出對應的手牌，在同版本 state 之後送出，最後才送 game_over。
         private = {
             pid: [_message("hand", player.private(version))]
-            for pid, player in self.players.items() if player.connected
+            for pid, player in self.players.items() if player.connected and not player.is_bot
         }
         return GameResult(reply=reply, public_messages=public, private_messages=private)
