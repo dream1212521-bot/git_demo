@@ -320,6 +320,69 @@ class GameDispatchTests(unittest.TestCase):
         self.server.close()
         self.assertTrue(self.game.calls.empty())
 
+    def test_give_up_uses_socket_identity_and_rejects_duplicate(self) -> None:
+        client = self.connect_client()
+        self.assertEqual(self.send(client, "join", 1, name="小青")["type"], "ack")
+        game_thread = self.next_call(None, "join")
+        payload = {"round_id": 1, "turn_id": 4}
+        self.assertEqual(self.send(client, "give_up", 5, **payload), Message(
+            type="ack", request_id=5, payload={},
+        ))
+        thread, player_id, request = self.game.calls.get(timeout=_TIMEOUT)
+        self.assertIs(thread, game_thread)
+        self.assertEqual(player_id, "p1")
+        self.assertEqual(request, Message(type="give_up", request_id=5, payload=payload))
+
+        for number in (5, 4):
+            with self.subTest(request_id=number):
+                reply = self.send(client, "give_up", number, **payload)
+                self.assertEqual((reply["type"], reply["payload"]["code"]),
+                                 ("error", "duplicate_request"))
+        # 接下來仍可以在原連線查詢，放棄質疑沒有解除身分或關閉 Socket。
+        self.assertEqual(self.send(client, "rule_query", 6, rule_id=None)["type"], "rule_result")
+        self.assertIs(self.next_call("p1", "rule_query"), game_thread)
+        self.assertTrue(self.game.calls.empty())
+
+    def test_give_up_rejects_missing_or_extra_fields(self) -> None:
+        client = self.connect_client()
+        cases = ({}, {"round_id": 1}, {"turn_id": 4},
+                 {"round_id": 1, "turn_id": 4, "player_id": "p2"})
+        for payload in cases:
+            with self.subTest(payload=payload):
+                reply = self.send(client, "give_up", 1, **payload)
+                self.assertEqual((reply["type"], reply["payload"]["code"]),
+                                 ("error", "invalid_message"))
+        # 欄位錯誤不進核心，也不消耗這個請求編號。
+        self.assertEqual(self.send(client, "rule_query", 1, rule_id=None)["type"], "rule_result")
+        self.next_call(None, "rule_query")
+        self.assertTrue(self.game.calls.empty())
+
+    def test_give_up_rejects_invalid_round_or_turn_numbers(self) -> None:
+        client = self.connect_client()
+        for field in ("round_id", "turn_id"):
+            for value in (True, "1", 1.0, None, 0, -1):
+                with self.subTest(field=field, value=value):
+                    payload: dict[str, object] = {"round_id": 1, "turn_id": 4}
+                    payload[field] = value
+                    reply = self.send(client, "give_up", 1, **payload)
+                    self.assertEqual((reply["type"], reply["payload"]["code"]),
+                                     ("error", "invalid_message"))
+        self.assertTrue(self.game.calls.empty())
+
+    def test_give_up_forwards_core_error_and_consumes_request_number(self) -> None:
+        client = self.connect_client()
+        payload = {"round_id": 1, "turn_id": 4}
+        self.assertEqual(self.send(client, "give_up", 1, **payload), Message(
+            type="error", request_id=1, payload={"code": "not_joined", "message": "測試拒絕"},
+        ))
+        self.next_call(None, "give_up")
+        # 格式合法時即使核心拒絕，也不能用同一編號再執行一次。
+        reply = self.send(client, "give_up", 1, **payload)
+        self.assertEqual((reply["type"], reply["payload"]["code"]), ("error", "duplicate_request"))
+        self.assertEqual(self.send(client, "join", 2, name="小青")["type"], "ack")
+        self.next_call(None, "join")
+        self.assertTrue(self.game.calls.empty())
+
     def test_half_close_delivers_pending_reply_then_disconnects_on_same_thread(self) -> None:
         client = self.connect_client()
         self.assertEqual(self.send(client, "join", 1, name="小青")["type"], "ack")

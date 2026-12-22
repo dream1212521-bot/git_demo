@@ -21,6 +21,7 @@
 | `start` | `{}` | 房主在大廳，玩家人數與準備狀態符合規格。 |
 | `play` | `round_id: int, turn_id: int, card_ids: list[str]` | 當前玩家，1～3 個互異的自有牌 ID。 |
 | `challenge` | `round_id: int, turn_id: int` | 當前玩家，且存在可質疑的上一手。 |
+| `give_up` | `round_id: int, turn_id: int` | 兩欄位均為正整數。最終對決的當前持牌玩家可放棄質疑，由 Game 判定。 |
 | `leave` | `{}` | 已加入。 |
 | `return_lobby` | `{}` | 房主在結算畫面。再開局沿用 `ready` 與 `start`。 |
 | `rule_query` | `rule_id: str 或 null` | 已連線即可查詢。 `null` 回傳全部規則項目，指定 ID 回傳對應項目。 |
@@ -49,7 +50,8 @@
 - `ROUND_START` 與 `RESOLUTION` 是核心的過渡狀態。共用列舉保留兩者，預設只送穩定快照。 `last_play` 只含玩家 ID 與張數。 `risk_stage` 是已發生的次數，初始為 0，最多為 6。
 - 同一收件者依序收到適用的回覆、`reveal`、`state`、自己的 `hand`、`game_over`。每次 `state` 都配同版本的 `hand`，大廳或無手牌時為空清單。 `reveal` 的 `round_id` 指被質疑的輪次，`state_version` 指判定後發出的快照版本。GUI 可先呈現翻牌事件，操作前使用同版本狀態與手牌。新連線應清除舊快照。
 - A 回報 `invalid_json`（含無效 UTF-8）、`invalid_message`（錯誤型別或欄位）、`unknown_type`、`duplicate_request` 及 `message_too_large`。錯誤 JSON 與封套可略過該筆後繼續。超限視為致命錯誤，送錯誤後關閉，連線已失效時直接清理。EOF 時有未結尾資料，以不完整訊框記錄並關閉。
-- B 回報 `already_joined`、`not_joined`、`room_full`、`wrong_phase`、`not_host`、`not_enough_players`、`not_ready`、`not_your_turn`、`stale_turn`、`invalid_cards`、`no_last_play` 或 `unknown_rule`。失敗的遊戲操作不改變狀態，也不推出新快照。重送舊回合操作時由編號檢查拒絕，畫面等最新快照再決定下一步。
+- B 回報 `already_joined`、`not_joined`、`room_full`、`wrong_phase`、`not_host`、`not_enough_players`、`not_ready`、`not_your_turn`、`stale_turn`、`invalid_cards`、`no_last_play` 或 `unknown_rule`。失敗的遊戲操作不改變狀態，也不推出新快照。同號或倒退的 `request_id` 由 A 拒絕。若用新請求編號送出過期回合或行動，B 回覆 `stale_turn`。
+- `give_up` 成功回同號 `ack`，保留玩家連線，依核心結果送新 `state`、同版本私人 `hand` 及適用的 `game_over`。只有實際質疑才送 `reveal`。仍連線的觀戰者收到公開狀態及空手牌。離線座位可以保留在公開快照，但已關閉的連線不收推送。
 
 ### 出牌與畫面模擬資料
 

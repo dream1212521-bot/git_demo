@@ -148,6 +148,22 @@ class BroadcastTests(unittest.TestCase):
             self.snapshot(client, 3, card_id)
             self.assertEqual(self.message(client, "game_over")["payload"]["state_version"], 3)
 
+    def test_give_up_ack_precedes_matching_private_snapshots_without_reveal(self) -> None:
+        first, second = self.two_players()
+        self.message(first, "ack", first.send("start", {}))
+        self.snapshot(first, 3, "p1-card")
+        self.snapshot(second, 3, "p2-card")
+
+        # 替身回傳一組固定公開快照與私人手牌，讓測試專注於 TCP 分派。
+        number = second.send("give_up", {"round_id": 1, "turn_id": 4})
+        self.message(second, "ack", number)
+        first_state = self.snapshot(first, 4, "p1-card")
+        second_state = self.snapshot(second, 4, "p2-card")
+        self.assertEqual(first_state, second_state)
+        # 確認兩條連線都沒多收到 ACK、翻牌或別人的手牌，且仍可收發。
+        self.ping(first)
+        self.ping(second)
+
     def test_misplaced_hand_and_hidden_fields_never_broadcast(self) -> None:
         first, second = self.two_players()
         original = self.game.handle

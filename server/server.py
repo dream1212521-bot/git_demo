@@ -31,6 +31,7 @@ _REQUEST_FIELDS = {
     "start": {},
     "play": {"round_id": int, "turn_id": int, "card_ids": list},
     "challenge": {"round_id": int, "turn_id": int},
+    "give_up": {"round_id": int, "turn_id": int},
     "leave": {},
     "return_lobby": {},
     "rule_query": {"rule_id": (str, type(None))},
