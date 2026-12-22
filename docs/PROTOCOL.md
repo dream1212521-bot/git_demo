@@ -16,7 +16,7 @@
 
 | `type` | `payload` | 條件 |
 | --- | --- | --- |
-| `join` | `name: str` | 未加入，且 Server 在大廳。去除首尾空白後 1～20 個字元。 |
+| `join` | `name: str`，可附 `room_id: str` | 未加入。暱稱去除首尾空白後 1～20 個字元。空房號建房，四位房號加入指定房間。省略房號進共用預設房。 |
 | `ready` | `ready: bool` | 已加入且在大廳。 |
 | `start` | `{}` | 房主在大廳，玩家人數與準備狀態符合規格。 |
 | `play` | `round_id: int, turn_id: int, card_ids: list[str]` | 當前玩家，1～3 個互異的自有牌 ID。 |
@@ -33,20 +33,28 @@
 
 | `type` | `payload` | 收件人 |
 | --- | --- | --- |
-| `ack` | 僅 `join` 有 `player_id: str`，其餘為 `{}` | 請求者 |
+| `ack` | `join` 回 `player_id: str`，有送 `room_id` 的 `join` 另回 `room_id: str`。其餘為 `{}` | 請求者 |
 | `error` | `code: str, message: str`。文字供顯示，程式使用代碼 | 請求者或格式錯誤的連線 |
-| `state` | `PublicState` | 所有已加入玩家 |
+| `state` | `PublicState` | 同房已加入玩家 |
 | `hand` | `PrivateHand` | 僅手牌所屬玩家 |
-| `reveal` | `state_version: int, round_id: int, target_rank: str, challenger_id: str, played_by: str, cards: list[Card], challenge_succeeded: bool, penalty_player_id: str, risk_stage: int, eliminated: bool` | 所有已加入玩家，且僅在完成質疑判定後 |
-| `game_over` | `state_version: int, winner_id: str 或 null, rounds: int, players: list[PlayerStats]` | 所有仍連線的已加入玩家 |
+| `reveal` | `state_version: int, round_id: int, target_rank: str, challenger_id: str, played_by: str, cards: list[Card], challenge_succeeded: bool, penalty_player_id: str, risk_stage: int, eliminated: bool` | 同房已加入玩家，且僅在完成質疑判定後 |
+| `game_over` | `state_version: int, winner_id: str 或 null, rounds: int, players: list[PlayerStats]` | 同房仍連線的已加入玩家 |
 | `rule_result` | `items: list[RuleItem]`。每項含 `id`、`question`、`answer` 字串 | 請求者 |
 | `stats_result` | `games_total: int, rounds_total: int, player: PlayerStats` | 請求者 |
 
 `PlayerStats` 欄位為 `player_id: str`、`games_played`、`wins`、`plays`、`challenges`、`challenges_won`，後五項為非負整數。結算事件內是本場資料，查詢是統計模組資料。百分比由畫面從計數換算，分母為零時顯示「—」。首版規則選單需控制在單一訊框上限內。
 
+## 建立與加入房間
+
+- 房號是四個 ASCII 數字的字串，保留前導零。`room_id` 為空字串時建立編號房。伺服器依序分配 `0000` 至 `9999`，成功送出建房 ACK 才登記。第九階段保留已建立的房間，回收及重用留待後續驗收。
+- 省略 `room_id` 的舊版請求進入共用預設房，成功回覆只有 `player_id`。預設房無公開房號。`ClientNetwork.send("join", {"name": "小林", "room_id": ""})` 用於建房，指定 `"0000"` 則加入該房。GUI 透過 `NetworkEvent` 取得同號 `ack`，保存 `payload.room_id` 和 `payload.player_id`。
+- 格式錯誤回 `invalid_message`，未登記房號回 `room_not_found`，房號用完回 `room_limit`，核心工廠無法建立房間回 `room_unavailable`。房滿、開局及房主規則由核心判定，沿用 `room_full`、`wrong_phase` 等回覆。已入房連線再送 `join` 回 `already_joined`。格式驗證通過後即消耗請求編號，入房失敗重試須用新編號。
+- Server 依連線查房，每房獨立保存核心及玩家對照。同一 `player_id` 可出現在不同房。核心仍接收只有 `name` 的 `join`。公開狀態與私人手牌按來源房間分派，加入前仍可查詢規則。
+- 整合端用 `TCPServer(game_factory=...)` 提供每次建立獨立核心的工廠。單一 `game=` 只供舊版預設房使用。C 的 Drive 展示版使用平面封包與 `welcome`，正式串接須調整為本文件的 JSON 封套與同號 `ack`。`add_bot`、`remove_bot`、`is_bot` 及戰績隔離仍待共同確認。
+
 ## 快照與錯誤
 
-- 公開快照在每次成功變更時遞增 `state_version`。回合與行動 ID 為正整數，新回合遞增 `round_id`，每次交棒或新輪首位行動遞增 `turn_id`，兩者在同一 Server 執行期間不重用。大廳的 `round_id`、`turn_id`、`target_rank`、`active_player_id`、`last_play` 為 `null`。結算時 `active_player_id` 為 `null`。沒有可質疑牌時 `last_play` 為 `null`。
+- 公開快照在同房每次成功變更時遞增 `state_version`。回合與行動 ID 為正整數，新回合遞增 `round_id`，每次交棒或新輪首位行動遞增 `turn_id`，兩者在同一個房間實例內不重用。大廳的 `round_id`、`turn_id`、`target_rank`、`active_player_id`、`last_play` 為 `null`。結算時 `active_player_id` 為 `null`。沒有可質疑牌時 `last_play` 為 `null`。
 - `ROUND_START` 與 `RESOLUTION` 是核心的過渡狀態。共用列舉保留兩者，預設只送穩定快照。 `last_play` 只含玩家 ID 與張數。 `risk_stage` 是已發生的次數，初始為 0，最多為 6。
 - 同一收件者依序收到適用的回覆、`reveal`、`state`、自己的 `hand`、`game_over`。每次 `state` 都配同版本的 `hand`，大廳或無手牌時為空清單。 `reveal` 的 `round_id` 指被質疑的輪次，`state_version` 指判定後發出的快照版本。GUI 可先呈現翻牌事件，操作前使用同版本狀態與手牌。新連線應清除舊快照。
 - A 回報 `invalid_json`（含無效 UTF-8）、`invalid_message`（錯誤型別或欄位）、`unknown_type`、`duplicate_request` 及 `message_too_large`。錯誤 JSON 與封套可略過該筆後繼續。超限視為致命錯誤，送錯誤後關閉，連線已失效時直接清理。EOF 時有未結尾資料，以不完整訊框記錄並關閉。
@@ -65,14 +73,14 @@
 
 ## Python 模組介面
 
-下列簽章是給各分支實作的合約。 `common/protocol.py` 目前提供資料型別，解碼器、TCP、遊戲核心與 GUI 實作分別在各功能分支完成。
+下列簽章是給各分支實作的合約。`common/protocol.py` 提供資料型別及解碼器。正式 Game 與 GUI 的編號房間串接仍待驗收。
 
 | 檔案 | 提案介面與責任 |
 | --- | --- |
 | `common/constants.py` | 共用預設主機、埠、長度、人數、牌型、牌組、階段與出牌限制。 |
 | `common/protocol.py`（A） | `encode_message(message: Message) -> bytes`，輸出含 LF 的訊框。 `MessageDecoder.feed(chunk: bytes) -> list[Message \| FrameIssue]` 按接收順序回傳完整訊框或錯誤，並保留未完成的尾端。 `MessageDecoder.finish() -> FrameIssue \| None` 在 EOF 取出不完整訊框錯誤（`invalid_message`）。編碼時拒絕無效封套、無效 JSON 值或超長資料，拋出 `ValueError`。 |
 | `server/game.py`（B） | `Game.handle(player_id: str \| None, request: Message) -> GameResult` 及 `Game.disconnect(player_id: str) -> GameResult \| None`。斷線函式可重複呼叫，已離開者回傳 `None`。核心從 A 取得已檢查的請求格式，自行驗證權限、回合及規則。 |
-| `server/server.py`（A） | 接收執行緒把訊息及斷線交給同一條遊戲佇列。A 驗證格式、更新連線身分並分派 `GameResult`。 `reply` 送來源連線，`public_messages` 送所有已加入且連線的玩家，`private_messages` 依 Player ID 單獨送出。單一 Socket 的寫出需保持順序。 |
+| `server/server.py`（A） | 接收執行緒把訊息及斷線交給同一條遊戲佇列。A 驗證格式、更新連線身分並分派 `GameResult`。 `reply` 送來源連線，`public_messages` 送同房已加入且連線的玩家，`private_messages` 依同房 Player ID 單獨送出。單一 Socket 的寫出需保持順序。 |
 | `client/network.py`（A） | `ClientNetwork.connect(host: str, port: int = DEFAULT_PORT) -> None` 在背景連線。 `send(message_type: str, payload: Mapping[str, object]) -> int` 將請求排入背景傳送並回傳編號，未連線時拋出 `ConnectionError`。 `events: queue.Queue[NetworkEvent]`，`close() -> None` 可重複呼叫。 |
 | `client/client.py`、`client/ui.py`（C） | GUI 主迴圈以 `get_nowait()` 取出 `NetworkEvent`。 `connected` 只表示 TCP 已連通，收到 `join` 的 `ack` 後才算加入大廳。 `message` 內為 Server 封包，其餘事件用來更新連線畫面，`detail` 提供文字原因或 `None`。 |
 

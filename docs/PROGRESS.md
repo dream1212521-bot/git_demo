@@ -1,5 +1,13 @@
 # 開發進度與跨電腦交接
 
+## 第九階段　四位數房號與入房
+
+- A 分支基準為 `8c7c077`。界定空字串建房、ASCII 四位字串加入指定房間，以及省略房號進共用預設房。房號與玩家 ID 由同一遊戲執行緒管理。測試使用替身核心。
+- 已唯讀核對 B `6333d73`、C `66e8549`、`main` `6024b99`，並檢查 C 的 Drive 展示版。展示版已有房號畫面與電腦玩家，但是使用平面 JSON、`welcome` 及另一套核心，和 GitHub 的 A／B 介面仍須聯調。[C 的展示版](https://drive.google.com/drive/folders/1szbcMucI7ehPrjoAEqp1d8SIpO0sKsjN)
+- Windows、Python 3.13.6 在第八階段的 46 項測試通過（23.072 秒），四人單機多程序 TCP 通過。本次雲端 Linux、Python 3.13.5 的原版 46 項通過（11.474 秒），新增 11 項通過（4.309 秒），完整 57 項通過（最後一輪 16.001 秒），編譯檢查通過。
+- 雲端獨立 CLI 實測 `0000` 建房、查無房號後重試加入、`0001` 建房及 Server 關閉通過（0.963 秒）。既有四人單機多程序 TCP 驗收也通過（3.008 秒）。本機重跑可使用 `python -m unittest tests.test_network_rooms -v`、`python -m unittest discover -s tests -v` 和 `python -m tests.network_multiprocess`。
+- 待完成或待驗收：本階段 Windows 複驗、完整跨房訊息隔離、房間回收及房號重用、電腦玩家、正式 Game 多房串接、正式 GUI 及跨實體電腦 LAN。單機測試保留單機分類。
+
 ## 第八階段　放棄質疑與新版規則
 
 - 基準為 A `e5c7edb`。唯讀核對 B `6333d73`、C `66e8549` 與 `main` `6024b99`。A 開放 `give_up` 並沿用既有欄位驗證、回覆和公私訊息分派。

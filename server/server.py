@@ -1,5 +1,7 @@
 """TCP Server、玩家連線身分與公開、私人事件分派。"""
 
+from __future__ import annotations
+
 import argparse
 import logging
 import socket
@@ -20,6 +22,8 @@ logger = logging.getLogger(__name__)
 _POLL_INTERVAL = 0.2
 _IO_TIMEOUT = 3.0
 _RECV_BYTES = 4096
+_ROOM_ID_LENGTH = 4
+_MAX_NUMBERED_ROOMS = 10 ** _ROOM_ID_LENGTH
 _FRAME_ERRORS = {
     "invalid_json": "訊框不是有效的 UTF-8 JSON",
     "invalid_message": "訊息封套格式有誤",
@@ -106,17 +110,30 @@ class _DemoGame:
 
 
 @dataclass(eq=False)
+class _Room:
+    room_id: str | None
+    game: GameCore
+    players: dict[str, _Connection] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
 class _Connection:
     socket: socket.socket
     address: tuple[str, int]
     closing: Event = field(default_factory=Event)
     # 身分和請求編號由遊戲執行緒獨自讀寫。網路位址不作為玩家身分。
     player_id: str | None = None
+    room: _Room | None = None
     last_request_id: int = 0
+
+
+_RoomUpdate = tuple[_Room, GameResult]
 
 
 def _valid_payload(message_type: str, payload: Mapping[str, object]) -> bool:
     fields = _REQUEST_FIELDS[message_type]
+    if message_type == "join" and "room_id" in payload:
+        fields = {**fields, "room_id": str}
     if payload.keys() != fields.keys():
         return False
     for name, expected in fields.items():
@@ -128,7 +145,12 @@ def _valid_payload(message_type: str, payload: Mapping[str, object]) -> bool:
             return False
 
     if message_type == "join":
-        return 1 <= len(cast(str, payload["name"]).strip()) <= MAX_NAME_LENGTH
+        room_id = cast(str, payload.get("room_id", ""))
+        return (
+            1 <= len(cast(str, payload["name"]).strip()) <= MAX_NAME_LENGTH
+            and (not room_id or (len(room_id) == _ROOM_ID_LENGTH
+                                 and room_id.isascii() and room_id.isdecimal()))
+        )
     if message_type == "play":
         # 牌數、重複牌與所有權由核心以 invalid_cards 判定。
         return all(isinstance(card_id, str) for card_id in cast(list[object], payload["card_ids"]))
@@ -192,17 +214,31 @@ class TCPServer:
         *,
         game: GameCore | None = None,
         reply: Callable[[Message], Message] | None = None,
+        game_factory: Callable[[], GameCore] | None = None,
     ) -> None:
-        if game is not None and reply is not None:
-            raise ValueError("請擇一提供 game 或測試用的 reply")
+        if sum(value is not None for value in (game, reply, game_factory)) > 1:
+            raise ValueError("game、reply 與 game_factory 最多指定一項")
         self._host = host
         self._port = port
-        self._game = game if game is not None else _DemoGame(reply or _demo_reply)
+        if game is None:
+            demo_reply = reply if reply is not None else _demo_reply
+
+            def new_demo_game() -> GameCore:
+                return _DemoGame(demo_reply)
+
+            self._game_factory = game_factory if game_factory is not None else new_demo_game
+            game = self._game_factory()
+        else:
+            # 既有 game= 注入一個實例，供相容房使用。
+            self._game_factory = None
+        self._default_room = _Room(None, game)
+        self._rooms: dict[str, _Room] = {}
+        # 本階段保留已建立的房間，不回收或重用房號。
+        self._next_room_number = 0
         self._stopping = Event()
         self._lifecycle_lock = Lock()
         self._clients_lock = Lock()
         self._clients: dict[_Connection, Thread] = {}
-        self._players: dict[str, _Connection] = {}
         # 事件內的 None 代表該連線離線。整筆 None 用來停止遊戲執行緒。
         self._events: Queue[tuple[_Connection, Message | FrameIssue | None] | None] = Queue()
         self._accept_thread: Thread | None = None
@@ -380,12 +416,40 @@ class TCPServer:
                 continue
 
             sent = self._send(client, frame)
+            if sent and client.room is not None:
+                room_id = client.room.room_id
+                if room_id is not None and room_id not in self._rooms:
+                    # 同一遊戲執行緒完成回覆後才公布新房。寫入失敗由下方解除綁定。
+                    self._rooms[room_id] = client.room
+                    self._next_room_number += 1
             disconnected = self._disconnect(client) if close_after_reply or not sent else None
             self._publish(result, disconnected)
 
+    def _select_join_room(self, room_id: str | None, request_id: int) -> _Room | Message:
+        if room_id is None:
+            return self._default_room
+        if room_id:
+            room = self._rooms.get(room_id)
+            if room is None:
+                return _error_reply(request_id, "room_not_found", "查無此房號")
+            return room
+        if self._game_factory is None:
+            return _error_reply(request_id, "room_unavailable", "目前無法建立編號房間")
+        if self._next_room_number >= _MAX_NUMBERED_ROOMS:
+            return _error_reply(request_id, "room_limit", "四位數房號已用完")
+        try:
+            game = self._game_factory()
+        except Exception as exc:
+            logger.warning("無法建立房間核心：%s", type(exc).__name__)
+            return _error_reply(request_id, "room_unavailable", "目前無法建立編號房間")
+        if game is self._default_room.game or any(game is other.game for other in self._rooms.values()):
+            logger.warning("遊戲核心工廠重複回傳既有實例")
+            return _error_reply(request_id, "room_unavailable", "目前無法建立編號房間")
+        return _Room(f"{self._next_room_number:0{_ROOM_ID_LENGTH}d}", game)
+
     def _dispatch_request(
         self, client: _Connection, request: Message
-    ) -> tuple[Message, bool, GameResult | None]:
+    ) -> tuple[Message, bool, _RoomUpdate | None]:
         request_id = request["request_id"]
         message_type = request["type"]
         if request_id is None or request_id < 1:
@@ -399,29 +463,43 @@ class TCPServer:
 
         # 通過網路層驗證即消耗編號。核心拒絕後重送同號也不會再次執行。
         client.last_request_id = request_id
+        room = client.room if client.room is not None else self._default_room
         if message_type == "join":
+            if client.room is not None:
+                return _error_reply(request_id, "already_joined", "這條連線已加入"), False, None
+            room_id = cast(str | None, request["payload"].get("room_id"))
+            selected = self._select_join_room(room_id, request_id)
+            if not isinstance(selected, _Room):
+                return selected, False, None
+            room = selected
             name = cast(str, request["payload"]["name"])
             request = Message(type=message_type, request_id=request_id, payload={"name": name.strip()})
-        result = self._game.handle(client.player_id, request)
-        response = result["reply"]
+        game_result = room.game.handle(client.player_id, request)
+        response = game_result["reply"]
         if response is None or response["request_id"] != request_id:
             raise ValueError("核心回覆必須帶有原請求的編號")
         if response["type"] not in {"ack", "error", "rule_result", "stats_result"}:
             raise ValueError("核心回傳了無效的回覆類型")
         if response["type"] == "error":
             return response, False, None
+        if message_type == "join" and response["type"] != "ack":
+            raise ValueError("核心必須以 ack 接受加入")
+        result = (room, game_result)
         if response["type"] == "ack":
             if message_type == "join":
                 player_id = response["payload"].get("player_id")
                 if (
-                    client.player_id is not None
-                    or not isinstance(player_id, str)
+                    not isinstance(player_id, str)
                     or not player_id
-                    or player_id in self._players
+                    or player_id in room.players
                 ):
                     raise ValueError("核心回傳的玩家身分無法綁定")
+                client.room = room
                 client.player_id = player_id
-                self._players[player_id] = client
+                room.players[player_id] = client
+                if room.room_id is not None:
+                    response = Message(type="ack", request_id=request_id,
+                                       payload={"player_id": player_id, "room_id": room.room_id})
             elif message_type == "leave":
                 # 核心已處理離開，先解除身分；送出 ACK 後再終止 Socket。
                 self._remove_player(client)
@@ -437,12 +515,12 @@ class TCPServer:
             logger.warning("連線 %s:%s 傳送失敗：%s", *client.address, type(exc).__name__)
             return False
 
-    def _publish(self, *results: GameResult | None) -> None:
+    def _publish(self, *results: _RoomUpdate | None) -> None:
         pending = deque(result for result in results if result is not None)
         while pending and not self._stopping.is_set():
-            result = pending.popleft()
+            room, result = pending.popleft()
             try:
-                failed = self._fan_out(result)
+                failed = self._fan_out(room, result)
             except (KeyError, TypeError, AttributeError):
                 logger.warning("略過格式有誤的核心推送結果")
                 continue
@@ -452,7 +530,7 @@ class TCPServer:
                 if update is not None:
                     pending.append(update)
 
-    def _fan_out(self, result: GameResult) -> list[_Connection]:
+    def _fan_out(self, room: _Room, result: GameResult) -> list[_Connection]:
         public: dict[int, dict[str, list[bytes]]] = {}
         for message in result["public_messages"]:
             encoded = _encode_push(message, _PUBLIC_TYPES)
@@ -462,7 +540,7 @@ class TCPServer:
                 bucket.setdefault(message["type"], []).append(frame)
 
         failed = []
-        for player_id, client in self._players.items():
+        for player_id, client in room.players.items():
             if self._stopping.is_set():
                 break
             # 以已驗證的連線身分查表，只取出這位玩家的私人資料。
@@ -487,25 +565,30 @@ class TCPServer:
                 failed.append(client)
         return failed
 
-    def _remove_player(self, client: _Connection) -> str | None:
-        player_id = client.player_id
-        if player_id is not None:
-            del self._players[player_id]
-            client.player_id = None
-        return player_id
+    def _remove_player(self, client: _Connection) -> tuple[_Room, str] | None:
+        room, player_id = client.room, client.player_id
+        if room is None or player_id is None:
+            return None
+        del room.players[player_id]
+        client.room = None
+        client.player_id = None
+        return room, player_id
 
-    def _disconnect(self, client: _Connection) -> GameResult | None:
+    def _disconnect(self, client: _Connection) -> _RoomUpdate | None:
         if client.closing.is_set():
             return None
         client.closing.set()
-        player_id = self._remove_player(client)
+        membership = self._remove_player(client)
         try:
             client.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        if player_id is not None:
+        if membership is not None:
+            room, player_id = membership
             try:
-                return self._game.disconnect(player_id)
+                result = room.game.disconnect(player_id)
+                if result is not None:
+                    return room, result
             except Exception as exc:
                 logger.warning("核心斷線清理失敗：%s", type(exc).__name__)
         return None
