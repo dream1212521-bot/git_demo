@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from common.constants import MAX_FRAME_BYTES, RISK_STAGES, TARGET_RANKS
 from common.protocol import GameResult, Message, PublicPlayer, PublicState
 from server.deck import ordered_deck
-from server.game import Game
+from server.game import Game, decide_bot_action
 from server.player import Player
 from server.statistics import Statistics, rates
 
@@ -122,15 +122,14 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(self.game.players["p2"].is_host)
         self.assertEqual(self.join("戊"), "p5")
 
-    def test_only_host_and_everyone_ready(self):
-        # 依序測試人數不足、非房主、房主未準備、取消準備，以及開局後的操作限制。
+    def test_host_starts_when_other_humans_ready(self):
+        # 依序測試人數不足、非房主、其他真人未準備、取消準備，以及開局後的操作限制。
         a = self.join("A")
         self.reject("not_enough_players", a, "start")
         b = self.join("B")
         self.reject("not_host", b, "start")
-        self.ok(b, "ready", ready=True)
         self.reject("not_ready", a, "start")
-        self.ok(a, "ready", ready=True)
+        self.ok(b, "ready", ready=True)
         self.ok(b, "ready", ready=False)
         self.reject("not_ready", a, "start")
         self.ok(b, "ready", ready=True)
@@ -577,6 +576,187 @@ class CoreTests(unittest.TestCase):
             stats.record(1, [Player("p1", "甲").match_stats("p1")])
             self.assertEqual(stats.games_total, 1)
             self.assertEqual(path.read_text(encoding="utf-8"), "bad json")
+
+
+    # 以下驗證人機與多房間功能。所有測試均不依賴 GUI 或真實網路連線。
+    def test_bot_lobby_permissions_and_capacity(self):
+        a = self.join("AI_1")
+        b = self.join("乙")
+        self.reject("not_host", b, "add_bot")
+        self.reject("not_host", b, "remove_bot")
+        self.reject("no_bot", a, "remove_bot")
+        self.reject("invalid_message", a, "remove_bot", player_id=b)
+        self.ok(a, "add_bot")
+        self.ok(a, "add_bot")
+        self.reject("room_full", a, "add_bot")
+        bots = [p for p in self.game.players.values() if p.is_bot]
+        self.assertEqual([p.name for p in bots], ["AI_2", "AI_3"])
+        self.assertTrue(all(p.ready and not p.is_host for p in bots))
+        self.ok(a, "remove_bot")
+        self.assertNotIn(bots[-1].player_id, self.game.players)
+        self.reject("not_ready", a, "start")
+        self.ok(b, "ready", ready=True)
+        self.ok(a, "start")
+        self.reject("wrong_phase", a, "add_bot")
+        self.reject("wrong_phase", a, "remove_bot")
+
+    def test_bot_cannot_be_impersonated_or_receive_a_hand_packet(self):
+        host = self.join("房主")
+        self.ok(host, "add_bot")
+        self.reject("not_joined", "p2", "ready", ready=True)
+        self.assertIsNone(self.game.disconnect("p2"))
+        result = self.ok(host, "start")
+        self.assertEqual(set(result["private_messages"]), {host})
+        row = event(result, "state")["players"][1]
+        self.assertEqual(row["card_count"], 5)
+        self.assertEqual(set(row), PublicPlayer.__required_keys__)
+        if "is_bot" in PublicPlayer.__required_keys__:
+            self.assertTrue(row["is_bot"])
+        self.assertNotIn("threshold", json.dumps(result))
+        self.assertNotIn("card_id", json.dumps(result["public_messages"]))
+
+    def test_bot_takes_turn_without_extra_network_request(self):
+        a = self.join("甲")
+        self.ok(a, "add_bot")
+        self.ok(a, "start")
+        before = self.game.state_version
+        result = self.play()
+        # 真人出牌與電腦回應各有一份快照，原本的 ack 只有一份。
+        versions = [m["payload"]["state_version"] for m in result["public_messages"]
+                    if m["type"] == "state"]
+        self.assertGreaterEqual(len(versions), 2)
+        self.assertEqual(versions, list(range(before + 1, self.game.state_version + 1)))
+        self.assertEqual(versions, [m["payload"]["state_version"]
+                                    for m in result["private_messages"][a]])
+        self.assertEqual(self.game.active_player_id, a)
+        self.assertIsNone(self.game.pending_bot_turn())
+
+    def test_delayed_bot_event_runs_once_and_rejects_old_turns(self):
+        self.game.auto_bots = False
+        a = self.join("甲")
+        self.ok(a, "add_bot")
+        self.ok(a, "start")
+        self.play()
+        ticket = self.game.pending_bot_turn()
+        self.assertIsNotNone(ticket)
+        bot, rid, tid = ticket
+        self.assertIsNone(self.game.execute_bot_turn(a, rid, tid))
+        self.assertIsNone(self.game.execute_bot_turn(bot, rid + 1, tid))
+        self.assertIsNone(self.game.execute_bot_turn(bot, rid, tid - 1))
+        self.assertIsNone(self.game.execute_bot_turn(bot, True, tid))
+        self.assertIsNone(self.game.execute_bot_turn(*ticket)["reply"])
+        after = self.game.public_state()
+        self.assertIsNone(self.game.execute_bot_turn(*ticket))
+        self.assertEqual(after, self.game.public_state())
+
+    def test_bot_strategy_uses_only_own_cards_and_public_information(self):
+        hand = ordered_deck()[-5:]
+        # 沒有上一手時必須出牌，最終對決則固定質疑。
+        for seed in range(30):
+            ids = decide_bot_action(hand, "A", 0, False, random.Random(seed))
+            self.assertTrue(1 <= len(ids) <= 3)
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertTrue(set(ids) <= {c["card_id"] for c in hand})
+        self.assertIsNone(decide_bot_action(hand, "A", 3, True, Fixed()))
+
+    def test_bot_challenges_last_hand_and_resets_for_next_match(self):
+        # 固定首家為真人，先讓電腦正常跟牌，最後一手必須由電腦質疑。
+        self.game = Game(rng=Fixed(1), deck_factory=fixed_deck, stats_path=None, auto_bots=False)
+        a = self.join("甲")
+        self.ok(a, "add_bot")
+        self.ok(a, "start")
+        self.play(3)
+        step = self.game.execute_bot_turn(*self.game.pending_bot_turn())
+        self.assertIsNone(event(step, "state")["players"][0].get("hand"))
+        self.assertEqual(self.game.active_player_id, a)
+        self.play(2)
+        result = self.game.execute_bot_turn(*self.game.pending_bot_turn())
+        self.assertEqual(event(result, "reveal")["challenger_id"], "p2")
+        self.assertEqual(event(result, "game_over")["winner_id"], a)
+        self.ok(a, "return_lobby")
+        bot = self.game.players["p2"]
+        self.assertTrue(bot.is_bot and bot.ready and bot.alive)
+        self.assertEqual((bot.hand, bot.risk_stage, bot.challenges), ([], 0, 0))
+        self.ok(a, "start")
+
+    def test_host_passes_to_human_and_empty_room_clears_bots(self):
+        a = self.join("甲")
+        self.ok(a, "add_bot")
+        b = self.join("乙")
+        self.game.disconnect(a)
+        self.assertTrue(self.game.players[b].is_host)
+        self.assertFalse(self.game.players["p2"].is_host)
+        self.ok(b, "leave")
+        self.assertEqual(self.game.players, {})
+
+    def test_last_human_disconnect_cancels_bot_turn(self):
+        self.game.auto_bots = False
+        a = self.join("甲")
+        self.ok(a, "add_bot")
+        self.ok(a, "add_bot")
+        self.ok(a, "start")
+        self.play()
+        ticket = self.game.pending_bot_turn()
+        result = self.game.disconnect(a)
+        self.assertIsNone(event(result, "game_over")["winner_id"])
+        self.assertEqual(self.game.phase, "LOBBY")
+        self.assertFalse(self.game.players)
+        self.assertIsNone(self.game.execute_bot_turn(*ticket))
+        self.assertEqual(self.game._stats.games_total, 1)
+
+    def test_rooms_share_statistics_without_sharing_cards(self):
+        # 模擬兩房同時存在，先各自開局，再以相反順序結算，最後直接讀檔驗證。
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "stats.json"
+            rooms = [Game(stats_path=path, rng=Fixed(), deck_factory=fixed_deck) for _ in range(2)]
+            seats = []
+            for room in rooms:
+                self.game = room
+                a = self.join("同名")
+                self.ok(a, "add_bot")
+                self.ok(a, "start")
+                seats.append(a)
+            self.assertTrue(set(rooms[0].players).isdisjoint(rooms[1].players))
+            state = rooms[0].public_state()
+            rooms[1].disconnect(seats[1])
+            self.assertEqual(state, rooms[0].public_state())
+            rooms[0].disconnect(seats[0])
+            saved = Statistics(path)
+            self.assertEqual((saved.games_total, saved.rounds_total), (2, 2))
+            for pid in seats:
+                self.assertEqual(saved.query(pid)["player"]["games_played"], 1)
+                self.assertEqual(saved.query(pid)["player"]["wins"], 0)
+            self.assertEqual(saved.query("p2")["player"]["wins"], 1)
+            self.assertEqual(saved.query("p4")["player"]["wins"], 1)
+
+    def test_one_human_can_finish_against_one_to_three_bots(self):
+        # 以不同亂數種子跑完整對局，包含最後一位真人淘汰後觀戰的情況。
+        for n in (1, 2, 3):
+            for seed in range(10):
+                self.game = Game(rng=random.Random(seed), stats_path=None)
+                a = self.join("甲")
+                for _ in range(n):
+                    self.ok(a, "add_bot")
+                self.ok(a, "start")
+                for _ in range(500):
+                    if self.game.phase == "GAME_OVER":
+                        break
+                    self.assertEqual(self.game.active_player_id, a)
+                    if self.game.public_state()["last_play"]:
+                        self.ok(a, "challenge", **self.ids())
+                    else:
+                        self.play()
+                self.assertEqual(self.game.phase, "GAME_OVER")
+                self.assertEqual(self.game._stats.games_total, 1)
+                self.assertEqual(sum(p.alive for p in self.game.players.values()), 1)
+
+    def test_both_rule_formats_are_available(self):
+        data = json.loads((Path(__file__).resolve().parents[1] / "data/rules.json").read_text(
+            encoding="utf-8"))
+        self.assertTrue(all(s["heading"] and s["lines"] for s in data["sections"]))
+        self.assertEqual(data["items"], self.send(None, "rule_query", rule_id=None)
+                         ["reply"]["payload"]["items"])
+        self.assertIn("電腦", data["items"][0]["answer"])
 
 
 if __name__ == "__main__":
