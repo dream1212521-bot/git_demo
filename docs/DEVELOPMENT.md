@@ -8,7 +8,7 @@
 | `feature/network`（A） | TCP、JSON 編解碼、連線身分、請求分派與公開／私人訊息 |
 | `feature/game`（B） | 牌組、玩家與回合、質疑、淘汰、勝負、規則問答與統計 |
 | `feature/gui`（C） | 連線表單、大廳、遊戲桌面、結算畫面與介面素材 |
-| `integration/final` | 第十二階段以 A 為基準，選擇性匯入 B 的正式 Game |
+| `integration/final` | 整合主線以 A 為基準，選擇性匯入 B 的正式 Game 和 C 的 GUI |
 
 從專案根目錄執行 Python。三人依 `PROJECT_SPEC.md` 和 `PROTOCOL.md` 開發。A 與 B 以 `GameResult` 對接，A 與 C 以 `NetworkEvent` 對接。B 可用指定牌組和可控制的亂數測試。C 可用協定中的 `state` 與自己玩家的 `hand` 先做畫面。
 
@@ -131,97 +131,9 @@ def join_result(
 | `message` 的 `ack`、`error`、`rule_result` | 同號 ACK 結束待處理操作。錯誤依 `payload.code` 處理，顯示 `message`。`request_id=None` 表示無法對應單一請求。`rule_result.payload.items` 供規則畫面顯示。 |
 | `message` 的 `state`、`hand` | 公開玩家列表和自己的手牌分開暫存。收到同版本的一對才用於遊戲畫面。依階段、`active_player_id` 和自己的 `player_id` 決定按鈕狀態。 |
 
-GUI 主迴圈每幀呼叫 `poll_network()`，並用 `current_snapshot` 顯示已配對的快照。以下範例把連線狀態、規則結果和錯誤文字保留給畫面層使用。
+正式 GUI 每幀呼叫 `LiarsBarApp.process_network_messages()`，從 A 的 `ClientNetwork.events` 取出事件。連線回覆與離房、斷線即時處理。牌桌推送和遊戲操作 ACK 依收到順序進入畫面佇列，`state` 與 `hand` 配對後一起套用。翻牌動畫期間，主迴圈仍處理輸入、網路事件與畫面繪製。
 
-```python
-from queue import Empty
-
-from client.network import ClientNetwork
-
-network = ClientNetwork()
-pending = {}
-nickname = "小青"
-player_id = None
-state = hand = current_snapshot = None
-rules = []
-status = "disconnected"
-detail = None
-
-
-def reset_session():
-    global player_id, state, hand, current_snapshot, rules
-    pending.clear()
-    player_id = state = hand = current_snapshot = None
-    rules = []
-
-
-def open_connection(host, port=1060):
-    global status, detail
-    network.close()
-    reset_session()
-    status, detail = "connecting", None
-    network.connect(host, port)
-
-
-def send_request(kind, payload):
-    global detail
-    try:
-        number = network.send(kind, payload)
-    except (ConnectionError, ValueError) as error:
-        detail = str(error)
-        return
-    pending[number] = kind
-
-
-def poll_network():
-    global player_id, state, hand, current_snapshot, rules, status, detail
-    for _ in range(64):
-        try:
-            event = network.events.get_nowait()
-        except Empty:
-            break
-        if event["kind"] == "connected":
-            status, detail = "joining", None
-            send_request("join", {"name": nickname})
-            continue
-        if event["kind"] in {"connect_failed", "disconnected"}:
-            reset_session()
-            status, detail = event["kind"], event["detail"]
-            continue
-
-        message = event["message"]
-        kind, payload = message["type"], message["payload"]
-        if kind in {"ack", "error", "rule_result", "stats_result"}:
-            request_kind = pending.pop(message["request_id"], None)
-            if kind == "ack" and request_kind == "join":
-                player_id, status = payload["player_id"], "joined"
-            elif kind == "ack" and request_kind == "leave":
-                status = "leaving"
-            elif kind == "error":
-                detail = payload["message"]
-                if request_kind == "join":
-                    status = "join_failed"
-            elif kind == "rule_result":
-                rules = payload["items"]
-        elif kind == "state":
-            if state is None or payload["state_version"] >= state["state_version"]:
-                state = payload
-        elif kind == "hand":
-            if hand is None or payload["state_version"] >= hand["state_version"]:
-                hand = payload
-
-        if (status == "joined" and state is not None and hand is not None
-                and state["state_version"] == hand["state_version"]):
-            current_snapshot = (state, hand)
-        else:
-            current_snapshot = None
-```
-
-出牌請求使用目前 `state` 的 `round_id`、`turn_id` 及選中的 `card_ids`。質疑請求只帶 `round_id`、`turn_id`。兩種操作都應等到 `state` 與 `hand` 已配對且輪到自己，再依畫面狀態提供操作。`reveal` 及 `game_over` 可依各自版本交給畫面事件處理，`stats_result` 可交給統計視圖。等待期間保留 GUI 事件迴圈，重連後使用新的請求編號與玩家身分。TCP 尚未收到回覆時，GUI 無法判定 Server 是否已執行該請求，避免把舊請求自動重送到新連線。
-
-GUI 整合至少驗證連線失敗、加入遭拒後再次加入、配對快照才可操作、正常離開、Server 斷線以及重新連線後舊事件已清空。
-
-放棄質疑以 `send_request("give_up", {"round_id": state["round_id"], "turn_id": state["turn_id"]})` 傳送。C 使用已配對的 `PLAYER_TURN` 快照。輪到自己、自己是唯一仍連線且存活的持牌者，且有他人的 `last_play` 時，畫面提供質疑與放棄。B 驗證所有操作。`connected=true` 且 `alive=false` 表示可觀戰。用 `risk_stage` 更新風險格，並在新回合換成同版本手牌。
+使用當前的 `round_id`、`turn_id` 與選中的 `card_ids` 組合出牌請求。出牌、質疑及放棄質疑只對當前玩家開放。發送後，同號 ACK 與後續的配對快照都到齊才恢復操作。收到同號錯誤會解除等待並顯示原因。離房或斷線會清除遊戲版本、身份和待播畫面事件，重連使用新請求編號與新身分。
 
 ### 人機通訊交接
 
@@ -229,7 +141,7 @@ GUI 整合至少驗證連線失敗、加入遭拒後再次加入、配對快照�
 - C 在已加入的大廳以 `ClientNetwork.send("add_bot", {})` 或 `ClientNetwork.send("remove_bot", {})` 送出。按鈕可參考房主、階段及座位數。畫面以同號回覆和快照為準，從 `players` 讀取 `is_bot`，舊版缺欄位時可預設為 `False`。
 ### 第十三階段 GUI 接入
 
-- GitHub 的 C 基準 `36738ac` 已有 `client/client.py` 及 `client/ui.py`。程式已呼叫 `ClientNetwork.send(kind, payload)`、處理同號 `ack` 並配對同版本快照。第十三階段以第十二階段已驗收的版本為基礎，選擇性匯入兩檔，再核對已授權且實際交付的素材。 [C 的提交](https://github.com/dream1212521-bot/git_demo/commit/36738ac23c418d479251eba5577ce986d08f4dfe)
-- 檢查 `LobbyScreen.can_start()` 與 `_auto_ready()`。現有畫面依賴房主自動送 `ready`，開局按鈕仍要求所有座位 ready。依正式規格只檢查非房主真人的準備，並核對房主資格及 2～4 人限制。
-- 用正式 Server 核對編號房 ACK、私牌配對、出牌與質疑按鈕、放棄質疑、翻牌動畫、Bot 批次版本、結算與重開、規則問答及個人戰績。確認等待回覆期間視窗可操作，重連會清除舊身分、快照與動畫。
-- 依 Windows 的 `requirements.txt` 安裝 Pygame，再由專案根目錄執行 `python -m client.client`。用至少兩個 GUI 程序和 CLI 混合測試，再記錄 GUI 與跨實體電腦 LAN 的結果。
+- 以已驗收的 [A＋B 基準](https://github.com/dream1212521-bot/git_demo/commit/6f9681f0782ffa88d899851d6bedc768d3a18171) 為起點，選擇性匯入 C 的 `client/client.py` 和 `client/ui.py`。原樣來源由獨立檔案或 Git 提交保存，整合修改另記錄。 [C 的來源提交](https://github.com/dream1212521-bot/git_demo/commit/a5deb8d755e0a353206494d05536b65b821d4e7a)
+- 房主按鈕依房主權限、2～4 席與其他真人的準備狀態啟用。非房主可準備或取消準備，Bot 在核心中自動準備。「再玩一場」只有在非房主明確點擊時才登記回大廳後自動準備。
+- Bot 仍由正式 Game 同步推進。GUI 只調整畫面播放節奏，普通 Bot 快照已有後續事件時縮短停留。每次翻牌以伺服器事件呈現，並保留下一份同版本快照及結算。
+- 本階段使用 C 內建的素材缺省畫法。正式 CLI 為 `python -m server.server`，GUI CLI 為 `python -m client.client [host] [port]`。本機演練與跨電腦計畫見 [測試計畫](TEST_PLAN.md#第十三階段正式-gui-驗收)。

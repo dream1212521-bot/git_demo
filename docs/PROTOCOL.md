@@ -1,6 +1,6 @@
 # JSON 通訊協定與模組介面
 
-本文件記錄第十二階段 A＋B 正式整合使用的介面。傳輸為 TCP、UTF-8 及每筆 JSON 以 LF 分隔，預設埠 1060，JSON 本體上限 16,384 位元組。GUI 接入依本介面驗收。
+本文件記錄第十三階段正式 Server 與 Pygame Client 使用的介面。傳輸為 TCP、UTF-8 及每筆 JSON 以 LF 分隔，預設埠 1060，JSON 本體上限 16,384 位元組。
 
 來源 [專案 README（9e08b92）](https://github.com/dream1212521-bot/git_demo/blob/9e08b9260f1cb0cfe9826096ae3a9396f36bcf2c/README.md)
 
@@ -79,6 +79,13 @@
 - B 回報 `already_joined`、`not_joined`、`room_full`、`wrong_phase`、`not_host`、`not_enough_players`、`not_ready`、`not_your_turn`、`stale_turn`、`invalid_cards`、`no_last_play` 或 `unknown_rule`。失敗的遊戲操作不改變狀態，也不推出新快照。同號或倒退的 `request_id` 由 A 拒絕。若用新請求編號送出過期回合或行動，B 回覆 `stale_turn`。
 - `give_up` 成功回同號 `ack`，保留玩家連線，依核心結果送新 `state`、同版本私人 `hand` 及適用的 `game_over`。只有實際質疑才送 `reveal`。仍連線的觀戰者收到公開狀態及空手牌。離線座位可以保留在公開快照，但已關閉的連線不收推送。
 
+### 正式 GUI 的版本處理
+
+- GUI 將 `join` 的同號 ACK 用於保存 `player_id` 與房號，收到公私快照配對後才顯示大廳。送出的操作由 `request_id` 對應 ACK、錯誤或查詢結果。
+- `reveal → state → hand → game_over` 依線上順序呈現。Bot 連續行動可能一次帶回多組事件，GUI 按版本播放翻牌並套用快照。遊戲操作 ACK 與其後的配對快照皆處理後，GUI 才能再次送出行動。同號 `error` 會解除該操作的等待。
+- `give_up` 只會收到適用的快照與結算。GUI 以最終對決前後同一位玩家公開的風險遞增顯示放棄結果，牌面維持覆蓋。
+- 動畫只影響呈現時點。離房、斷線與查詢回覆由 GUI 即時處理。新連線使用自己的房號、身分、版本與事件佇列。
+
 ### 出牌與畫面模擬資料
 
 以下三行是三筆獨立封包。先用 `state` 和自己的 `hand` 建立畫面，再產生 `play`。
@@ -91,7 +98,7 @@
 
 ## Python 模組介面
 
-下列簽章是給各分支實作的合約。`common/protocol.py` 提供資料型別及解碼器。正式 Game 的編號房已通過雲端 TCP 驗收，GUI 串接排在第十三階段。
+下列簽章是給各分支實作的合約。`common/protocol.py` 提供資料型別及解碼器。正式 Game 與 Pygame Client 的編號房串接已在雲端驗收。
 
 | 檔案 | 介面與責任 |
 | --- | --- |

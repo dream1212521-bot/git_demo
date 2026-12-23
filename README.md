@@ -17,7 +17,7 @@
 - 公開狀態廣播、私人手牌分流、翻牌與版本同步。
 - 規則問答及已結算戰績查詢。
 
-正式 Game 已可透過命令列連線遊玩。2D 圖形介面安排於第十三階段接入。
+正式 Server 支援 Pygame 圖形介面與命令列 Client。GUI 提供房間、私人手牌、翻牌、風險與戰績畫面。
 
 ## 三、系統架構
 
@@ -96,7 +96,7 @@ Server 另以 `state` 向已加入玩家廣播公開狀態，並以 `hand` 單�
 
 ### 5.1 系統需求
 
-- Python 3.12 以上。第十二階段在 Linux、Python 3.12.14 驗收 A＋B。
+- Python 3.12 以上。第十三階段在 Linux、Python 3.12.14 驗收 A＋B＋C。
 - 網路模組使用 Python 標準函式庫，無須額外安裝套件。
 - GUI 依專案 `requirements.txt` 採用 Pygame 2.6.1。
 
@@ -110,31 +110,36 @@ python -m pip install -r requirements.txt
 
 ### 5.3 執行方式
 
-正式 Server 與命令列 Client 分別從專案根目錄啟動。
+先從專案根目錄啟動正式 Server。
 
 ```powershell
 python -m server.server --host 127.0.0.1 --port 1060
-python -m tests.network_demo client --host 127.0.0.1 --port 1060 --json
 ```
 
-另開 2～4 個 Client 終端機。建房、加入、準備及完整對局的指令見 [正式手動演練](docs/TEST_PLAN.md#正式-game-手動演練)。
+另開一個或多個終端機，分別啟動 GUI Client。第一位玩家建立房間，其餘玩家輸入四位房號加入，完成準備後由房主開始。房主也可加入 Bot。
+
+```powershell
+python -m client.client 127.0.0.1 1060
+```
+
+手動步驟見 [正式 GUI 驗收](docs/TEST_PLAN.md#第十三階段正式-gui-驗收)。
 
 ## 六、測試結果
 
-2026/12/23 於雲端 Linux、Python 3.12.14 驗收。
+2026/12/23 於雲端 Linux、Python 3.12.14、Pygame 2.6.1 驗收。
 
 | 測試項目 | 結果 |
 | --- | --- |
-| 原有 A 網路／協定測試與 B 牌組／核心測試 | 128/128 通過 |
-| 正式 Game 多 Client TCP 整合測試 | 7/7 通過 |
-| 全套測試 | 135/135 通過 |
-| GUI 與跨實體電腦 LAN | 待驗收 |
+| 原有 A＋B 自動化測試 | 135/135 通過 |
+| GUI 整合及字型相容性驗收 | 10/10 通過 |
+| 完整測試套件 | 145/145 通過 |
+| Linux 實際 GUI 視窗 | 兩個獨立程序完成建房、入房、開局、出牌、翻牌、離房結算及人機質疑抽驗 |
+| 第十三階段 Windows 與跨實體電腦 LAN | 待驗收 |
 
-各項耗時與範圍見 [驗收紀錄](docs/PROGRESS.md#第十二階段正式-ab-整合)。
+各項耗時與範圍見 [驗收紀錄](docs/PROGRESS.md#第十三階段正式-abc-gui-整合)。
 
 ## 七、未來改進方向
 
-- 將 GUI 接入已驗收的 A＋B，再驗證完整的畫面操作。
 - 進行跨實體電腦區域網路測試與異常情境複驗。
 - 改善慢速連線處理，並評估加入加密傳輸及更完善的連線復原機制。
 

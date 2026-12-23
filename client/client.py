@@ -9,6 +9,7 @@
 """
 from __future__ import annotations # 讓型別標註 (例如 list[str]) 在舊版 Python 也能使用
 
+import argparse
 import os # 匯入作業系統工具，用來組合路徑
 import sys # 匯入系統工具，用來讀啟動參數、結束程式、修改模組搜尋路徑
 import time # 匯入時間工具，用來記錄動畫開始的時間
@@ -20,14 +21,17 @@ if __package__ in (None, ""): # 如果不是用 python -m client.client 方式�
 # 下面這幾行 import 要放在補上根目錄之後，否則直接按 ▶ 執行時會找不到 client / common
 import pygame # 匯入 pygame 遊戲引擎，負責視窗、畫圖、滑鼠鍵盤事件
 
+from collections import deque
 from queue import Empty # 事件佇列空了的例外
 import client.ui as ui_module # 讀取 REALISTIC_EFFECTS 設定 (槍與血特效開關)
 from client.network import ClientNetwork # 組員 A 的網路模組
 from client.ui import (FPS, HEIGHT, UI, WIDTH, LobbyScreen, MenuScreen, RulesScreen, TableScreen, # 畫面與繪圖工具
                        make_blood_overlay, make_seat_blood_marks, prepare_aimed_gun) # 血跡特效、槍口對準計算
-from common.constants import DEFAULT_HOST, DEFAULT_PORT, MAX_PLAY_CARDS # 預設 IP、預設埠號、每次最多出幾張
+from common.constants import DEFAULT_HOST, DEFAULT_PORT, MAX_PLAY_CARDS, RISK_STAGES # 預設 IP、預設埠號、每次最多出幾張
 
 GAME_ACTIONS = ("play", "challenge", "give_up") # 牌桌上的行動 (送出後要等伺服器結果才能再按)
+GAME_PUSHES = {"state", "hand", "reveal", "game_over"}
+EVENTS_PER_FRAME = 64
 
 
 class LiarsBarApp:
@@ -56,15 +60,18 @@ class LiarsBarApp:
     def _clear_session(self):
         self.connected = self.connecting = False # 連線狀態：已連上、連線中
         self.join_packet = None # 連上之後要送出的 join 封包
+        self.server_endpoint = ""
         self.pending = {} # 已送出、還沒收到回覆的請求：{request_id: 種類} (避免把別的 ack 當成加入成功)
         self.people = {} # 這場見過的玩家資料 (有人離開後結算表仍查得到名字)
         self.version = -1 # 目前畫面使用的快照版本
-        self.waiting_action = False # 出牌或質疑送出後，等伺服器結果時按鈕停用
+        self.waiting_action = False # 等到動作 ACK 後的公私快照配對才恢復操作
+        self.action_acked = False
+        self.presentation = deque() # 依線上順序保留遊戲事件與動作 ACK
+        self.reveal_version = -1
         self.snapshots = {} # 還沒配對完成的 state / hand：{版本: {"state": ..., "hand": ...}}
         self.resume_at = 0 # 暫停處理封包到這個時間 (人機連續行動時讓畫面看得清楚)
         self.round_base = None # 這場第一輪的 round_id (用來算「第幾輪」)
         self.want_ready = False # 按了「再玩一場」：回到大廳後自動按準備
-        self.host_ready_version = None # 房主自動準備已送出的快照版本 (避免重複送)
         self.my_id = self.room_state = self.game_over_msg = None # 我的玩家 ID、目前房間狀態、結算標題
         self.game_summary = self.stats_data = self.roulette_anim = None # 結算表、累計戰績、開槍動畫
         self.room_id = self.my_name = self.last_liar_summary = "" # 房號、我的暱稱、上回抓謊結果
@@ -80,6 +87,7 @@ class LiarsBarApp:
             except Empty:
                 break
         self._clear_session() # 清空所有資料
+        self.table.card_rects.clear()
         self.screen_mode = "MENU" # 切回主選單
         self.status_banner = reason # 顯示原因
 
@@ -94,11 +102,13 @@ class LiarsBarApp:
                 self.status_banner = "請輸入 IP:Port，Port 範圍是 1～65535"
                 return
             port = int(value)
+        host = host.strip() or DEFAULT_HOST
+        self.server_endpoint = f"{host}:{port}"
         self.join_packet = pkt # 記下要送的 join 封包
         self.connecting = True # 進入連線中
         self.status_banner = "連線中…"
         try:
-            self.net.connect(host.strip() or DEFAULT_HOST, port) # 交給組員 A 的模組在背景連線
+            self.net.connect(host, port) # 交給組員 A 的模組在背景連線
         except (OSError, RuntimeError, ValueError) as exc: # 位址格式錯誤等
             self.reset_to_menu(f"連線失敗：{exc}")
 
@@ -127,10 +137,10 @@ class LiarsBarApp:
 
     # 結算畫面按「再玩一場」：回到大廳後自動準備
     def play_again(self):
-        self.want_ready = True # 回到大廳時自動按準備
-        if self.lobby.is_host() and self.game_over_msg: # 房主：直接帶大家回大廳
-            self.send({"type": "return_lobby"})
-        else: # 其他人：等房主回大廳
+        if self.lobby.is_host():
+            self.back_to_lobby()
+        else: # 其他人：等房主回大廳，再依這次點擊送出準備
+            self.want_ready = True
             self.status_banner = "已登記再玩一場，等待房主返回大廳"
 
     # 結算畫面按「返回房間大廳」(只有房主能送出)
@@ -188,56 +198,74 @@ class LiarsBarApp:
         self._act("give_up")
 
     # ---------------- 處理伺服器封包 ----------------
-    # 主執行緒逐批更新畫面；翻牌動畫期間保留後續快照，避免人機連續行動蓋掉結果
     def process_network_messages(self):
-        if self.roulette_anim or time.monotonic() < self.resume_at: # 動畫播放中或暫停中
-            return
-        for _ in range(64): # 每幀最多處理 64 個事件，避免畫面卡住
+        # 每幀接收有限數量的網路事件。動畫期間仍能處理斷線、離房及查詢回覆。
+        for _ in range(EVENTS_PER_FRAME):
             try:
-                event = self.net.events.get_nowait() # 取出一個事件 (沒有就跳出)
+                event = self.net.events.get_nowait()
             except Empty:
                 break
             kind = event["kind"]
-            if kind == "connected": # TCP 連上 → 送出 join
+            if kind == "connected" and self.connecting:
                 self.connected = True
                 self.send(self.join_packet)
-            elif kind in ("connect_failed", "disconnected"): # 連不上或斷線
+            elif kind in ("connect_failed", "disconnected"):
                 if self.connecting or self.connected:
-                    self.reset_to_menu("連線失敗，請檢查 IP 和 Port" if self.connecting else "與伺服器連線中斷")
+                    reason = "連線失敗，請檢查 IP 和 Port" if self.connecting else "與伺服器連線中斷"
+                    self.reset_to_menu(reason)
                 return
-            elif kind == "message": # 伺服器送來的訊息
-                if not self.connected:
-                    continue
-                msg = event["message"]
-                data = msg["payload"]
-                action = self.pending.pop(msg["request_id"], None) # 這是哪個請求的回覆 (推播訊息是 None)
-                if msg["type"] == "error": # 請求失敗
-                    if action in GAME_ACTIONS:
-                        self.waiting_action = False # 按鈕恢復
-                    reason = data["message"]
-                    if action == "join": # 加入失敗 → 回主選單
-                        self.reset_to_menu(reason)
-                        return
-                    if action in ("add_bot", "remove_bot") and data["code"] == "unknown_type": # 伺服器沒有人機功能
-                        reason = "目前伺服器尚未支援人機，請改用真人連線"
-                    if action == "give_up" and data["code"] == "unknown_type": # 伺服器沒有放棄質疑
-                        reason = "目前伺服器尚未支援放棄質疑，請按「抓謊」"
-                    self.status_banner = reason
-                elif msg["type"] == "ack": # 請求成功
-                    if action == "join": # 加入成功 → 進大廳
-                        self.my_id = data["player_id"] # 記住我的玩家 ID
-                        self.my_name = self.join_packet["name"]
-                        self.room_id = data.get("room_id", "") # 伺服器有房號才會附上
-                        self.connecting = False
-                        self.screen_mode = "LOBBY"
-                        self.status_banner = "已連線，等待伺服器同步大廳"
-                    elif action == "leave": # 離開成功 → 回主選單
-                        self.reset_to_menu("已退出房間")
-                        return
-                elif msg["type"] in ("state", "hand", "reveal", "game_over", "rule_result", "stats_result"):
-                    getattr(self, "on_" + msg["type"])(data) # 交給對應的 on_xxx 處理
-                    if self.roulette_anim or time.monotonic() < self.resume_at: # 開始播動畫或需要暫停 → 剩下的下一幀再處理
-                        return
+            elif kind == "message" and self.connected:
+                self._receive_message(event["message"])
+
+        # 沿用翻牌及 Bot 畫面節奏。每個版本依序呈現，斷線時一併清除待播事件。
+        for _ in range(EVENTS_PER_FRAME):
+            if not self.presentation or self.roulette_anim or time.monotonic() < self.resume_at:
+                break
+            kind, data = self.presentation.popleft()
+            if kind == "action_ack":
+                self.action_acked = True
+            else:
+                getattr(self, "on_" + kind)(data)
+
+    def _receive_message(self, msg):
+        kind, number, data = msg["type"], msg["request_id"], msg["payload"]
+        if number is None:
+            if kind in GAME_PUSHES and self.my_id is not None:
+                self.presentation.append((kind, data))
+            elif kind == "error":
+                self.status_banner = data["message"]
+            return
+
+        action = self.pending.get(number)
+        if action is None:
+            return
+        if kind == "error":
+            del self.pending[number]
+            if action in GAME_ACTIONS:
+                self.waiting_action = self.action_acked = False
+            if action == "join":
+                self.reset_to_menu(data["message"])
+            else:
+                self.status_banner = data["message"]
+        elif kind == "ack" and action not in ("rule_query", "stats_query"):
+            del self.pending[number]
+            if action == "join":
+                self.my_id = data["player_id"]
+                self.my_name = self.join_packet["name"]
+                self.room_id = data.get("room_id", "")
+                self.connecting = False
+                self.status_banner = "已連線，等待伺服器同步大廳"
+            elif action == "leave":
+                self.reset_to_menu("已退出房間")
+            elif action in GAME_ACTIONS:
+                # ACK 標記與遊戲推送一起排隊，較早的快照無法提前解鎖。
+                self.presentation.append(("action_ack", None))
+        elif (kind, action) == ("rule_result", "rule_query"):
+            del self.pending[number]
+            self.on_rule_result(data)
+        elif (kind, action) == ("stats_result", "stats_query"):
+            del self.pending[number]
+            self.on_stats_result(data)
 
     # 收到：公開狀態
     def on_state(self, data):
@@ -257,7 +285,8 @@ class LiarsBarApp:
         if len(pair) != 2: # state 和 hand 還沒到齊
             return
         self.version = version
-        self.waiting_action = False # 伺服器結果到了，按鈕恢復
+        if self.action_acked:
+            self.waiting_action = self.action_acked = False
         self.snapshots = {v: p for v, p in self.snapshots.items() if v > version} # 只保留更新的版本
         st = pair["state"]
         players = [dict(p, id=p["player_id"], shots_fired=p["risk_stage"], # 轉成畫面使用的欄位名稱
@@ -276,8 +305,9 @@ class LiarsBarApp:
         for p in players:
             self.people[p["id"]] = p # 記住每位玩家
         last = st["last_play"]
+        self._show_give_up(st, players)
         active = st["active_player_id"]
-        duel = bool(last and sum(p["alive"] and p["card_count"] > 0 for p in players) == 1) # 最終對決：有上一手，而且只剩一人持牌
+        duel = bool(last and sum(p["connected"] and p["alive"] and p["card_count"] > 0 for p in players) == 1) # 最終對決：有上一手，而且只剩一人持牌
         round_no = (self.room_state or {}).get("round", 0) # 結算時 round_id 可能是 null，沿用上一個輪數
         if self.round_base is not None and st["round_id"] is not None:
             round_no = st["round_id"] - self.round_base + 1 # 第幾輪 (從 1 開始)
@@ -292,7 +322,7 @@ class LiarsBarApp:
         if phase != "LOBBY" or self.screen_mode != "RULES":
             self.screen_mode = "LOBBY" if phase == "LOBBY" else "TABLE"
         if phase == "LOBBY":
-            self._auto_ready(players, version) # 房主、按過再玩一場的人自動準備
+            self._ready_for_rematch(players)
         if phase == "PLAYER_TURN":
             self.status_banner = "輪到你了" if active == self.my_id else f"等待 {self._name(active)} 行動"
             if duel:
@@ -300,47 +330,57 @@ class LiarsBarApp:
             if last:
                 self.last_liar_summary = ""
                 self.ui.assets.play("play") # 播放出牌音效
-            if self.people.get(active, {}).get("is_bot"): # 輪到人機 → 稍微停一下，讓大家看清楚
-                self.resume_at = time.monotonic() + 0.45
+            if self.people.get(active, {}).get("is_bot"):
+                # 連續 Bot 快照仍逐版畫出。已有後續事件時縮短普通回合的停留。
+                self.resume_at = time.monotonic() + (0.08 if self.presentation else 0.45)
 
-    # 在大廳自動準備：房主不用按 (跟原本畫面一樣)；按過「再玩一場」的人回到大廳後也自動準備
-    def _auto_ready(self, players, version):
-        me = next((p for p in players if p["id"] == self.my_id), None) # 找出自己
-        if not me or me["ready"] or self.host_ready_version == version: # 已準備，或這個版本已經送過
-            self.want_ready = False if me and me["ready"] else self.want_ready
+    def _ready_for_rematch(self, players):
+        if not self.want_ready:
             return
-        if me["is_host"] or self.want_ready:
-            self.host_ready_version = version
-            self.want_ready = False
+        self.want_ready = False
+        me = next((p for p in players if p["id"] == self.my_id), None)
+        if me and not me["is_host"] and not me["ready"]:
             self.send({"type": "ready", "ready": True})
+
+    def _show_give_up(self, state, players):
+        # B 的放棄質疑只公布新快照。由最終對決的受罰者風險遞增辨識結果。
+        previous = self.room_state
+        if (not previous or not previous["must_challenge"] or state["last_play"]
+                or state["state_version"] == self.reveal_version
+                or state["phase"] not in ("PLAYER_TURN", "GAME_OVER")):
+            return
+        pid = previous["active_player_id"]
+        before = next((p for p in previous["players"] if p["id"] == pid), None)
+        after = next((p for p in players if p["id"] == pid), None)
+        if before and after and after["risk_stage"] == before["risk_stage"] + 1:
+            stage = after["risk_stage"]
+            self.last_liar_summary = f"上回結果：【{after['name']}】放棄質疑（不翻牌，風險 {stage}/{RISK_STAGES}）"
 
     # 用玩家 ID 查名字
     def _name(self, pid):
         return self.people.get(pid, {}).get("name", str(pid))
 
-    # 收到：翻牌結果 → 播放開槍動畫 (放棄質疑時也會收到，但沒有牌面，gave_up 為 true)
+    # 收到質疑的翻牌結果，依版本播放判定動畫。
     def on_reveal(self, data):
         if data["state_version"] <= self.version: # 舊的結果，忽略
             return
+        self.reveal_version = data["state_version"]
         loser = data["penalty_player_id"] # 接受處決的人
         caller, target = self._name(data["challenger_id"]), self._name(data["played_by"]) # 質疑者、被質疑者
         success = data["challenge_succeeded"] # 質疑成功 = 出牌者說謊
         cards = [c["rank"] for c in data["cards"]] # 翻開的牌面
-        gave_up = bool(data.get("gave_up", False)) # 最終對決放棄質疑 (不翻牌)
-        headline = f"【{caller}】放棄質疑，直接接受處決" if gave_up else f"【{caller}】抓【{target}】說謊 → {'抓謊成功！' if success else '抓謊失敗！'}"
+        headline = f"【{caller}】抓【{target}】說謊 → {'抓謊成功！' if success else '抓謊失敗！'}"
         result = dict(loser_id=loser, loser_name=self._name(loser), is_dead=data["eliminated"], # 動畫使用的資料
                       call_success=success, revealed_cards=cards, headline=headline, caller_name=caller,
-                      target_name=target, target_card=data["target_rank"], shots_fired=data["risk_stage"], gave_up=gave_up)
+                      target_name=target, target_card=data["target_rank"], shots_fired=data["risk_stage"])
         self.ui.assets.play("liar") # 播放抓謊音效
-        self.waiting_action = True # 動畫播完、新狀態到了才能操作
         blood = None # 預設沒有血跡
         if data["eliminated"] and ui_module.REALISTIC_EFFECTS: # 有人淘汰 (而且有開啟寫實特效)
             blood = make_blood_overlay() # 產生全畫面的血跡遮罩
             self.dead_blood_marks[loser] = make_seat_blood_marks() # 在淘汰者的座位上留下血跡
-        self.roulette_anim = dict(data=result, start_time=time.time(), blood=blood) # 記下動畫資料和開始時間
+        self.roulette_anim = dict(data=result, start_time=time.monotonic(), blood=blood) # 記下動畫資料和開始時間
         self.roulette_anim.update(prepare_aimed_gun(self.table.seat_index_of(loser))) # 算好槍的位置與方向 (也包含 seat_idx)
-        detail = "不翻牌" if gave_up else f"翻牌：{', '.join(cards)}" # 放棄質疑時沒有牌面
-        self.last_liar_summary = f"上回結果：{headline}（{detail}）" # 牌桌中間要顯示的摘要
+        self.last_liar_summary = f"上回結果：{headline}（翻牌：{', '.join(cards)}）"
         self.status_banner = headline
 
     # 收到：遊戲結束 → 整理結算表格
@@ -401,9 +441,13 @@ class LiarsBarApp:
 # ============================================================
 # 主程式：讀取啟動參數 (可帶伺服器 IP)，建立並執行遊戲
 def main():
-    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1" # 有帶參數就用它當預設 IP，否則用本機
-    port = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else DEFAULT_PORT # 第 2 個參數是 Port，沒帶就用 1060
-    LiarsBarApp(default_host=host, port=port).run() # 建立遊戲並開始主迴圈
+    parser = argparse.ArgumentParser(description="啟動遊戲的 Pygame Client")
+    parser.add_argument("host", nargs="?", default=DEFAULT_HOST, help="預設伺服器 IP")
+    parser.add_argument("port", nargs="?", type=int, default=DEFAULT_PORT, help="預設伺服器埠")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("伺服器埠必須介於 1 與 65535")
+    LiarsBarApp(default_host=args.host, port=args.port).run()
 
 
 if __name__ == "__main__": # 只有直接執行這個檔案時才會進來

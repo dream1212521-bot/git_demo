@@ -161,6 +161,111 @@ Set-Location 'C:\code\git_demo'
 
 最後在 Server 終端機按 `Ctrl+C`，需要檢視暫存戰績時，在同一終端機執行 `Get-Content $stats -Encoding utf8`。正式展示如需使用預設本機戰績檔，啟動時省略 `--stats-path $stats`。
 
+## 第十三階段正式 GUI 驗收
+
+原有 135 項沿用第十二階段測試。新增 7 項由 Pygame GUI 綁定 A 的 `ClientNetwork`，以回環 TCP 連上 B 的正式 Game，另新增 3 項字型相容性回歸測試，共計 10 項 GUI 測試。測試使用固定種子、系統分配的埠與每項獨立的暫存戰績檔。無頭測試會實際繪製 Pygame 畫面，並加速翻牌動畫時鐘。另以實際 Linux 視窗驗收兩個獨立 GUI 程序。第十三階段 Windows 與跨電腦結果請分開記錄。
+
+### Windows PowerShell 驗收指令
+
+```powershell
+Set-Location 'C:\code\git_demo'
+$py = 'C:\code\venv\Scripts\python.exe'
+& $py --version
+& $py -c "import pygame; assert pygame.version.ver == '2.6.1'; print(pygame.version.ver)"
+if ($LASTEXITCODE -ne 0) { throw '請先以 requirements.txt 安裝 Pygame 2.6.1' }
+
+& $py -X utf8 -m compileall -q server client common tests
+if ($LASTEXITCODE -ne 0) { throw '編譯失敗' }
+
+$oldVideo = $env:SDL_VIDEODRIVER
+$oldAudio = $env:SDL_AUDIODRIVER
+try {
+    $env:SDL_VIDEODRIVER = 'dummy'
+    $env:SDL_AUDIODRIVER = 'dummy'
+    & $py -X utf8 -m unittest tests.test_gui_integration -v --durations 0
+    if ($LASTEXITCODE -ne 0) { throw 'GUI 無頭驗收失敗' }
+    & $py -X utf8 -m unittest discover -s tests -v --durations 8
+    if ($LASTEXITCODE -ne 0) { throw '完整 unittest 失敗' }
+}
+finally {
+    $env:SDL_VIDEODRIVER = $oldVideo
+    $env:SDL_AUDIODRIVER = $oldAudio
+}
+
+& $py -X utf8 -m tests.network_multiprocess
+if ($LASTEXITCODE -ne 0) { throw '四 Client 多程序 TCP 驗收失敗' }
+git diff --check
+git diff --cached --check
+git status --short --branch
+```
+
+預期 GUI 套件 `Ran 10 tests`、完整套件 `Ran 145 tests`，兩次均為 `OK` 且沒有跳過。多程序測試預期顯示四個 Client 的 PID 及 `單機多程序 TCP 驗收 OK`，該項使用第十二階段的 A 網路 Demo。
+
+| 新增測試 | 驗收範圍 |
+| --- | --- |
+| `test_lobby_form_rules_ready_bots_room_isolation_and_rejoin` | 暱稱、非預設埠、房號與前導零、錯誤房號的同號回覆、準備及取消、Bot 增減、規則問答、不同房、房主轉移及重新加入。 |
+| `test_four_gui_humans_start_and_receive_twenty_distinct_cards` | 四位真人加入、準備及開局。同房公開狀態相同，四人各有五張不同的牌。 |
+| `test_two_gui_humans_finish_show_stats_and_restart` | 兩位真人操作 GUI 完成對局，越權出牌顯示錯誤，覆蓋牌面、翻牌、結算、本人戰績、返回大廳及重新開局。 |
+| `test_final_duel_give_up_updates_risk_without_reveal` | 最終對決切換操作，放棄質疑只從公開快照更新風險和結算，畫面不翻牌。 |
+| `test_bot_batch_applies_every_version_and_settlement` | 真人與兩位 Bot 整局，逐一比較收到及呈現的公私快照、翻牌、Bot 回合及結算。 |
+| `test_disconnect_processed_while_reveal_animation_is_still_active` | 尚在播放翻牌時關閉 Server，GUI 即時回到主選單並清除待播推送、動作與版本。 |
+| `test_ack_cannot_unlock_old_or_unpaired_snapshot` | 在 GUI 收件邊界控制時間，驗證錯號 ACK、ACK 之前的舊版本及缺私人快照皆無法解鎖。 |
+
+### 正式 Server 與 GUI 手動驗收
+
+正式 Server 使用暫存戰績檔演練。正式展示需要預設戰績時可省略 `--stats-path $stats`。
+
+```powershell
+Set-Location 'C:\code\git_demo'
+$py = 'C:\code\venv\Scripts\python.exe'
+$stats = Join-Path $env:TEMP ("git_demo_phase13_" + [guid]::NewGuid().ToString() + ".json")
+& $py -X utf8 -m server.server --host 127.0.0.1 --port 1060 --stats-path $stats
+```
+
+另外開 2～4 個 PowerShell 視窗，每個各執行一次。
+
+```powershell
+Set-Location 'C:\code\git_demo'
+& 'C:\code\venv\Scripts\python.exe' -X utf8 -m client.client 127.0.0.1 1060
+```
+
+| 操作 | 預期結果與截圖重點 |
+| --- | --- |
+| 兩個視窗輸入不同暱稱。甲建立房間，乙輸入甲畫面顯示的四碼房號加入。 | 擷取兩個大廳及編號，核對相同房號、不同「你」標記、同一位房主及正確 IP 和埠。可先輸入未使用房號驗證拒絕，在原視窗重試。 |
+| 乙準備、取消、再次準備。甲分別新增及移除 Bot。 | 乙的準備狀態同步，甲的開局按鈕隨之切換。Bot 座位有標記，滿四位後不能再加，房主無須按準備。擷取準備完成的大廳。 |
+| 甲開局。動作玩家選 1～3 張牌出牌，下一位質疑。 | 並排擷取兩位玩家的不同手牌、相同輪次和桌況。上一手只顯示牌背及張數，質疑後擷取翻牌內容、受罰玩家與風險。 |
+| 另開兩人局演練放棄。首位出三張，次位跟一張，首位再出完兩張。次位點「放棄質疑」。 | 跟牌按鈕切換為放棄質疑，其餘牌面維持覆蓋。擷取更新的風險和新輪，或淘汰與結算。 |
+| 每輪出牌後質疑直到結算。查「我的戰績」，由房主帶回大廳。非房主再次準備後開局。 | 擷取贏家、各玩家的單場計數及本人的累計戰績。重開後手牌、風險與畫面輪次重設。 |
+| 房主單獨建房，加入兩位 Bot 並開始。真人出牌，Bot 自動行動。 | 連續出牌、質疑與翻牌依序呈現，最後顯示正確結算。期間仍能按退出房間或關閉視窗，擷取數個連續狀態。 |
+| 兩個編號房並行。各房出牌或回大廳，讓其中一房的房主主動離房或關閉視窗。重開 Client 並試舊房號。 | 另一房的桌況不變。確認房主交接、離線淘汰或結算，最後一位真人離開後原編號房回收。Server 停止時，仍連線的視窗回主選單並顯示原因。 |
+
+每次記錄 Python、Pygame、房號、人數、測試結果與異常發生的步驟。自動化畫面與實際視窗截圖分別標示。
+
+## 第十四階段跨實體電腦 LAN 驗收計畫
+
+1. 準備至少兩台同一可信任區域網路下的實體電腦。A 作為 Server，B 作為遠端 GUI Client。記下各設備、Python、Pygame、實際 A 的 IPv4 與測試埠。執行 `ipconfig` 確認網卡位址。 [Windows ipconfig](https://learn.microsoft.com/zh-tw/windows-server/administration/windows-commands/ipconfig)
+2. A 在專案根目錄執行下列指令。B 使用 A 的區網 IPv4 與同一埠連線。成功建立 TCP 後，兩台可各開一個 GUI，均填寫 A 的區網 IPv4。 [PowerShell Test-NetConnection](https://learn.microsoft.com/powershell/module/nettcpip/test-netconnection)
+
+   ```powershell
+   # A 的 Server 終端機
+   Set-Location 'C:\code\git_demo'
+   $py = 'C:\code\venv\Scripts\python.exe'
+   $stats = Join-Path $env:TEMP ("git_demo_phase14_" + [guid]::NewGuid().ToString() + ".json")
+   & $py -X utf8 -m server.server --host 0.0.0.0 --port 1060 --stats-path $stats
+   ```
+
+   ```powershell
+   # B 的 GUI 終端機，A 的另一個終端機也可同樣啟動 GUI
+   Set-Location 'C:\code\git_demo'
+   $serverIp = Read-Host '輸入 A 電腦的區網 IPv4'
+   Test-NetConnection -ComputerName $serverIp -Port 1060
+   & 'C:\code\venv\Scripts\python.exe' -X utf8 -m client.client $serverIp 1060
+   ```
+
+3. 第一輪以兩台電腦的真人完成一局。第二輪補到 3～4 席並混用 Bot，驗證所有 Client 的公私快照與結算。另開第二房，驗證兩房並行與戰績查詢。
+4. 依序演練關閉遠端 Client、暫時中斷遠端網路、重連與 Server 重啟。記下照常運作的房間、房主交接、離線淘汰、舊房號回收及 UI 訊息。
+5. 每個案例記錄設備、時間、房號、可重現步驟、預期與實際結果。連線若失敗，記錄 TCP 探測及 Server 監聽資訊，再判斷網路是否允許裝置間連線。以取得兩台電腦的結果及截圖作為第十四階段驗收完成條件。
+
 ## A 網路模組驗收與四人 Demo
 
 基準為 `feature/network@99f6cb0`。以下命令在專案根目錄執行。實際執行結果見 [A 網路模組交付紀錄](PROGRESS.md#a-網路模組交付紀錄)。
