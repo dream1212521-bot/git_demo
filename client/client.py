@@ -318,6 +318,7 @@ class LiarsBarApp:
         for p in players:
             self.people[p["id"]] = p # 記住每位玩家
         last = st["last_play"]
+        self._show_give_up(st, players)
         active = st["active_player_id"]
         duel = bool(last and sum(p["connected"] and p["alive"] and p["card_count"] > 0 for p in players) == 1) # 最終對決：有上一手，而且只剩一人持牌
         round_no = (self.room_state or {}).get("round", 0) # 結算時 round_id 可能是 null，沿用上一個輪數
