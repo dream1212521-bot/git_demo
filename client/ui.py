@@ -22,7 +22,9 @@ import time # 匯入時間工具，用來計算動畫播放了幾秒
 import pygame # 匯入 pygame 遊戲引擎，負責畫圖、文字、圖片、音效
 
 from pathlib import Path
-from common.constants import DEFAULT_PORT, MAX_PLAYERS, RISK_STAGES
+from sys import platform
+
+from common.constants import DEFAULT_PORT, MAX_PLAYERS, MIN_PLAYERS, RISK_STAGES
 
 # 從目前檔案定位專案，從 VS Code 或命令列啟動都可共用素材。
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,14 +151,74 @@ class Assets:
 # ============================================================
 # 共用元件：字型、文字快取、按鈕、輸入框、頭像
 # ============================================================
-# 取得能顯示中文的字型 (依序嘗試常見的中文字型)
+def _direct_font_candidates(bold: bool):
+    if platform == "win32":
+        windows = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+        directories = [Path(windows) / "Fonts"]
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            directories.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+        families = (
+            (("msjhbd.ttc", "msjhbd.ttf"), ("msjh.ttc", "msjh.ttf")),
+            (("NotoSansCJKtc-Bold.otf", "NotoSansTC-Bold.ttf"),
+             ("NotoSansCJKtc-Regular.otf", "NotoSansTC-Regular.ttf", "NotoSansTC[wght].ttf")),
+            ((), ("mingliu.ttc", "msyh.ttc", "simhei.ttf")),
+        )
+    elif platform.startswith("linux"):
+        directories = [Path("/usr/share/fonts") / directory for directory in (
+            "opentype/noto", "truetype/noto", "noto-cjk", "google-noto-cjk",
+        )]
+        families = (
+            (("NotoSansCJKtc-Bold.otf", "NotoSansCJK-Bold.ttc"),
+             ("NotoSansCJKtc-Regular.otf", "NotoSansCJK-Regular.ttc")),
+        )
+    else:
+        return
+
+    for bold_files, regular_files in families:
+        for files, synthetic_bold in ((bold_files if bold else (), False), (regular_files, bold)):
+            for directory in directories:
+                for filename in files:
+                    yield directory / filename, synthetic_bold
+
+
+def _load_font_file(path: Path, size: int):
+    try:
+        if path.is_file():
+            font = pygame.font.Font(str(path), size)
+            # 量測文字會驗證 SDL_ttf 是否成功開啟字型。
+            if font.size(" ")[1] > 0:
+                return font
+    except (OSError, ValueError, pygame.error):
+        # 無法讀取或解析時，交給下一個字型候選。
+        pass
+    return None
+
+
 def get_cjk_font(size: int, bold: bool = False):
-    candidates = ["Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", "SimHei", "Arial"] # 微軟正黑體 (Windows)、蘋方 (Mac)、思源黑體 (Linux)…
-    for name in candidates: # 逐一嘗試
-        path = pygame.font.match_font(name, bold=bold) # 在電腦裡找這個字型的檔案
-        if path: # 找到了
-            return pygame.font.Font(path, size) # 用這個字型
-    return pygame.font.SysFont(None, size, bold=bold) # 都找不到就用 pygame 預設字型
+    """優先使用繁體中文字型，最後直接載入 Pygame 隨附字型。"""
+    # Windows 的 Pygame 系統字型列舉可能因整數型別的登錄值拋出 TypeError。
+    if platform != "win32":
+        for name in ("PingFang TC", "Noto Sans CJK TC", "Noto Sans TC", "SimHei"):
+            try:
+                path = pygame.font.match_font(name, bold=bold)
+            except (OSError, TypeError, ValueError, pygame.error):
+                break
+            if path:
+                font = _load_font_file(Path(path), size)
+                if font is not None:
+                    return font
+
+    for path, synthetic_bold in _direct_font_candidates(bold):
+        font = _load_font_file(path, size)
+        if font is not None:
+            if synthetic_bold:
+                font.set_bold(True)
+            return font
+
+    font = pygame.font.Font(None, size)
+    font.set_bold(bold)
+    return font
 
 
 # 讀取剪貼簿的文字 (讓暱稱可以用 Ctrl+V 貼上)
@@ -418,7 +480,7 @@ class MenuScreen:
     # 按下「輸入房號加入」
     def action_join_room(self):
         code = self.room_code.strip() # 取出房號
-        if len(code) != 4: # 防禦機制：房號必須是 4 位數
+        if len(code) != 4 or not code.isascii() or not code.isdigit():
             self.app.status_banner = "請先輸入 4 位數房號再按加入！" # 提示
             return
         self.app.connect_and_send({"type": MSG_JOIN, "name": self.player_name("玩家"), "room_id": code}) # 送出加入遊戲 (帶房號 = 加入那個房間)
@@ -685,12 +747,14 @@ class LobbyScreen:
         me = next((p for p in st["players"] if p["id"] == self.app.my_id), None) if st else None # 找出自己
         return bool(me and me.get("ready"))
 
-    # 房主能不能開始 (2 人以上，而且包含房主在內的每個人都已準備)
     def can_start(self) -> bool:
         st = self.app.room_state
-        if not st or len(st["players"]) < 2: # 不到 2 人
+        if not self.is_host() or st["state"] != "LOBBY":
             return False
-        return all(p.get("ready") for p in st["players"]) # 每個人 (含房主、人機) 都準備好了；房主進大廳時程式會自動幫他準備
+        players = st["players"]
+        return MIN_PLAYERS <= len(players) <= MAX_PLAYERS and all(
+            p["ready"] for p in players if not p["is_host"] and not p["is_bot"]
+        )
 
     # 處理點擊
     def handle_click(self, pos):
@@ -724,26 +788,10 @@ class LobbyScreen:
         ui.button(scr, self.btn_rules, "規則", TABLE_BORDER, ui.font_sm)
 
         ui.blit_center(scr, ui.text(ui.font_xl, f"房號：{app.room_id}", GOLD), (WIDTH // 2, 75)) # 大大的房號
-        ip = app.menu.server_ip.strip()
-        if ip.split(":")[0] in ("", "127.0.0.1", "localhost"):
-            if not hasattr(self, "lan_ip"): # 還沒查過本機 IP (只查一次就記住)
-                import socket # 匯入網路工具
-                try:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) # 建立 UDP socket
-                    s.connect(("8.8.8.8", 80)) # UDP 的 connect 不會真的送出資料，只是讓系統選出對外用的網卡
-                    self.lan_ip = s.getsockname()[0] # 取得那張網卡的區網 IP
-                    s.close() # 關閉
-                except OSError: # 沒有網路
-                    self.lan_ip = "127.0.0.1" # 只能顯示本機位址
-            ip = self.lan_ip
-            if ":" in app.menu.server_ip:
-                ip += ":" + app.menu.server_ip.rsplit(":", 1)[1]
-        if ":" not in ip and app.default_port != DEFAULT_PORT:
-            ip += f":{app.default_port}"
-        ui.blit_center(scr, ui.text(ui.font_md, f"朋友加入請輸入　伺服器 IP：{ip}　房號：{app.room_id}　（目前人數：{len(app.room_state['players']) if app.room_state else 0} / {MAX_PLAYERS}）", GOLD), # 告訴朋友要輸入的 IP 和房號，並顯示目前人數
-                       (WIDTH // 2, 118))
+        players = app.room_state["players"] if app.room_state else []
+        endpoint = f"伺服器：{app.server_endpoint}　房號：{app.room_id}　（目前人數：{len(players)} / {MAX_PLAYERS}）"
+        ui.blit_center(scr, ui.text(ui.font_md, endpoint, GOLD), (WIDTH // 2, 118))
 
-        players = app.room_state["players"] if app.room_state else [] # 房內玩家清單
         host_id = app.room_state["host_id"] if app.room_state else None # 房主編號
 
         for slot in range(MAX_PLAYERS): # 畫 4 個座位框
@@ -774,7 +822,7 @@ class LobbyScreen:
         if self.is_host(): # 房主才看得到操作按鈕
             can_add = len(players) < MAX_PLAYERS # 還沒滿 4 人才能加人機
             has_bot = any(p["is_bot"] for p in players) # 有人機才能移除
-            can_start = self.can_start() # 2 人以上而且大家都準備好才能開始
+            can_start = self.can_start()
             ui.button(scr, self.btn_add_bot, "+ 加入人機", BOT_COLOR if can_add else GRAY, ui.font_sm) # 加入人機按鈕 (不能按時變灰)
             ui.button(scr, self.btn_rem_bot, "- 移除人機", RED if has_bot else GRAY, ui.font_sm) # 移除人機按鈕
             ui.button(scr, self.btn_start_game, "開始遊戲", GREEN if can_start else GRAY) # 開始遊戲按鈕
@@ -833,7 +881,8 @@ class TableScreen:
         return bool(
             st and st["state"] == "PLAYER_TURN" and st["turn_player_id"] == app.my_id # 等待玩家行動，而且輪到我
             and not app.game_over_msg and not app.roulette_anim # 不在結算畫面，也不在判定動畫中
-            and not app.snapshots and not app.waiting_action and "leave" not in app.pending.values()
+            and not app.presentation and not app.snapshots and not app.waiting_action
+            and "leave" not in app.pending.values()
         )
 
     # ---------------- 點擊 ----------------
@@ -905,12 +954,16 @@ class TableScreen:
     def draw(self, scr):
         app, ui = self.app, self.app.ui
         anim = app.roulette_anim # 判定動畫資料
-        elapsed = time.time() - anim["start_time"] if anim else 0.0 # 動畫已經播放幾秒
-        if anim and elapsed > ROULETTE_DURATION: # 超過 3.6 秒
-            app.roulette_anim = anim = None # 動畫結束
+        elapsed = time.monotonic() - anim["start_time"] if anim else 0.0 # 動畫已經播放幾秒
+        giving_up = bool(anim and anim.get("kind") == "give_up")
+        if anim and elapsed >= ROULETTE_DURATION:
+            # 本幀仍保留放棄質疑的結果畫面，下一幀才套用等候中的手牌。
+            app.roulette_anim = None
+            if not giving_up:
+                anim = None
 
         shake_x = shake_y = 0 # 畫面震動的偏移量
-        if REALISTIC_EFFECTS and anim and FIRE_TIME <= elapsed <= FIRE_TIME + 0.7 and anim["data"]["is_dead"]: # 中彈後的 0.7 秒內
+        if REALISTIC_EFFECTS and anim and not giving_up and FIRE_TIME <= elapsed <= FIRE_TIME + 0.7 and anim["data"]["is_dead"]: # 中彈後的 0.7 秒內
             shake_x, shake_y = random.randint(-12, 12), random.randint(-12, 12) # 隨機晃動，製造震動效果
 
         canvas = self.canvas # 先畫在畫布上
@@ -949,8 +1002,10 @@ class TableScreen:
         ui.blit_center(canvas, ui.text(ui.font_xs, f"已選 {len(app.selected_ids)} / 3 張", GOLD), (self.btn_play.centerx, self.btn_play.y - 13)) # 目前選了幾張
         ui.button(canvas, self.btn_liar, "抓謊 (LIAR!)", RED if (my_turn and st.get("last_play")) else GRAY) # 抓謊按鈕
 
-        if anim: # 有判定動畫
-            self.draw_roulette(canvas, anim, elapsed, ordered) # 畫動畫
+        if giving_up:
+            self.draw_give_up(canvas, anim, elapsed)
+        elif anim: # 一般質疑維持原本的翻牌動畫
+            self.draw_roulette(canvas, anim, elapsed, ordered)
 
         if app.game_over_msg and not anim: # 遊戲結束 (而且動畫播完了)
             canvas.blit(self.dim_overlay, (0, 0)) # 背景變暗
@@ -1019,7 +1074,10 @@ class TableScreen:
         app, ui = self.app, self.app.ui
         summary = app.game_summary or {}
         ui.blit_center(canvas, ui.text(ui.font_xl, app.game_over_msg, GOLD), (WIDTH // 2, HEIGHT // 2 - 230)) # 顯示贏家
-        ui.blit_center(canvas, ui.text(ui.font_sm, f"本場共 {summary.get('rounds', 0)} 輪", WHITE), (WIDTH // 2, HEIGHT // 2 - 185))
+        details = f"本場共 {summary.get('rounds', 0)} 輪"
+        if app.last_liar_summary:
+            details += f"　{app.last_liar_summary}"
+        ui.blit_center(canvas, ui.text(ui.font_sm, details, WHITE), (WIDTH // 2, HEIGHT // 2 - 185))
         cols = [("玩家", 230), ("最終狀態", 150), ("風險指示器", 170), ("出牌次數", 110), ("質疑（成功）", 140)] # 欄位名稱與寬度
         total_w = sum(w for _, w in cols)
         x0, y = WIDTH // 2 - total_w // 2, HEIGHT // 2 - 150 # 表格左上角
@@ -1067,6 +1125,59 @@ class TableScreen:
 
         ui.button(canvas, self.btn_over_leave, "退出房間", RED)
 
+    def draw_give_up(self, canvas, anim, elapsed):
+        """放棄質疑不顯示牌面。新的一格漸亮後，再公布伺服器的判定。"""
+        ui = self.app.ui
+        canvas.blit(self.dim_overlay, (0, 0))
+        cx = WIDTH // 2
+        # 以經過秒數計算進度，讓不同畫面更新率的電腦有相同節奏。
+        progress = min(1.0, max(0.0, elapsed / FIRE_TIME))
+        done = progress >= 1.0
+        top = 202 + round(20 * (1 - min(1.0, elapsed / 0.25)) ** 2)
+        panel = pygame.Rect(cx - 317, top, 634, 336)
+        pygame.draw.rect(canvas, (26, 32, 30), panel, border_radius=22)
+        pygame.draw.rect(canvas, (168, 135, 73), panel, 2, border_radius=22)
+
+        def label(font, text, color, y):
+            # 長暱稱縮到面板內，不能蓋住邊框。
+            image = ui.text(font, text, color)
+            limit = panel.width - 56
+            if image.get_width() > limit:
+                height = round(image.get_height() * limit / image.get_width())
+                image = pygame.transform.smoothscale(image, (limit, height))
+            ui.blit_center(canvas, image, (cx, top + y))
+
+        label(ui.font_sm, "最終對決　／　本輪不翻牌", GOLD, 37)
+        label(ui.font_lg, f"【{anim['name']}】放棄質疑", WHITE, 86)
+        stage = anim["stage"]
+        # 維持原有格數，只讓這次增加的格子由左到右填滿。
+        gap, width = 8, 74
+        left = cx - (RISK_STAGES * (width + gap) - gap) // 2
+        for index in range(RISK_STAGES):
+            cell = pygame.Rect(left + index * (width + gap), top + 145, width, 30)
+            pygame.draw.rect(canvas, (63, 70, 67), cell, border_radius=6)
+            if index < stage - 1:
+                pygame.draw.rect(canvas, RISK_COLORS[index], cell, border_radius=6)
+            elif index == stage - 1:
+                fill = cell.copy()
+                fill.width = round(width * progress * progress * (3 - 2 * progress))
+                if fill.width:
+                    pygame.draw.rect(canvas, RISK_COLORS[index], fill, border_radius=6)
+                pygame.draw.rect(canvas, GOLD, cell.inflate(6, 6), 2, border_radius=8)
+        label(ui.font_sm, f"風險進度　{stage if done else stage - 1} / {RISK_STAGES}", WHITE, 202)
+
+        if not done:
+            label(ui.font_md, "判定中…", GOLD, 264)
+            return
+        if not anim.get("sound_done"):
+            anim["sound_done"] = True
+            ui.assets.play("click")
+        out = anim["eliminated"]
+        label(ui.font_lg, "淘汰" if out else "存活", (255, 145, 120) if out else (135, 223, 166), 257)
+        hint = "即將公布勝利者" if anim["game_over"] else (
+            "接下來以觀戰身分留在牌桌" if out else "即將進入下一輪")
+        label(ui.font_sm, hint, GOLD, 301)
+
     def draw_roulette(self, canvas, anim, elapsed, ordered):
         """翻牌後標示受罰座位，用六格風險指示器呈現伺服器判定。"""
         ui = self.app.ui
@@ -1095,10 +1206,7 @@ class TableScreen:
         call_ok = data.get("call_success", False) # 抓謊成功或失敗
         headline = data.get("headline") or f"【{data['caller_name']}】抓【{data['target_name']}】說謊" # 大標題
         ui.blit_center(canvas, ui.text(ui.font_lg, headline, GREEN if call_ok else RED), (WIDTH // 2, ys[0])) # 第 1 行：誰抓誰 (成功綠字、失敗紅字)
-        if data.get("gave_up"): # 放棄質疑：不翻牌
-            rev_str = f"放棄質疑，不翻牌（本輪目標牌：{data.get('target_card', '')}）"
-        else:
-            rev_str = f"翻開牌面：{', '.join(data['revealed_cards'])}（本輪目標牌：{data.get('target_card', '')}）" # 翻開的牌
+        rev_str = f"翻開牌面：{', '.join(data['revealed_cards'])}（本輪目標牌：{data['target_card']}）"
         ui.blit_center(canvas, ui.text(ui.font_md, rev_str, GOLD), (WIDTH // 2, ys[1])) # 第 2 行：翻牌結果
         if REALISTIC_EFFECTS: # 寫實模式：開槍的說法
             line3 = f"懲罰輪盤：【{data['loser_name']}】扣下板機 (第 {data['shots_fired']}/6 發)"
