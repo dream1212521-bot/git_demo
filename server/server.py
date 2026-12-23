@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import argparse
 import logging
 import socket
@@ -13,6 +14,9 @@ from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from typing import Protocol, cast
+# 支援 VS Code 直接按執行，將專案根目錄加入模組搜尋路徑
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common.constants import DEFAULT_HOST, DEFAULT_PORT, MAX_NAME_LENGTH, MAX_PLAYERS
 from common.protocol import (
@@ -630,7 +634,7 @@ class TCPServer:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="啟動正式遊戲的 TCP Server")
-    parser.add_argument("--host", default=DEFAULT_HOST, help="監聽的 IPv4 位址")
+    parser.add_argument("--host", default="0.0.0.0", help="監聽的 IPv4 位址")
     parser.add_argument("--port", default=DEFAULT_PORT, type=int, help="監聽埠（0 為自動選埠）")
     parser.add_argument("--demo", action="store_true", help="使用原有的最小連線測試核心")
     parser.add_argument("--stats-path", type=Path, help="正式模式的戰績檔（預設為 logs/game_stats.json）")
