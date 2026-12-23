@@ -1,5 +1,53 @@
 # 開發進度與跨電腦交接
 
+## 第十二階段正式 A＋B 整合
+
+### 已查證的分支與來源
+
+2026/12/23 查核 GitHub 分支及共同規格。雲端獨立工作樹使用本機 `integration/final`，以 A 的完整專案為基準。
+
+| 分支 | 查核結果 |
+| --- | --- |
+| A `feature/network` | [`15dcf83`](https://github.com/dream1212521-bot/git_demo/commit/15dcf830fc6007fd2f3daf946440511b14752ae3)，完整專案及共同規格。 |
+| B `feature/game` | [`fccd8d0`](https://github.com/dream1212521-bot/git_demo/commit/fccd8d0cb7891fa7928bd614159867f44919e230)，八個檔案，包含此次匯入的七檔與 B 的 `example.py`。從 A 比對到 B 的檔案樹會列出 37 個刪除項目。 |
+| C `feature/gui` | [`36738ac`](https://github.com/dream1212521-bot/git_demo/commit/36738ac23c418d479251eba5577ce986d08f4dfe)，包含 `client/client.py`、`client/ui.py` 及 `example.py`。 |
+| `main` | [`6024b99`](https://github.com/dream1212521-bot/git_demo/commit/6024b998d0bd88c46ab74953bea7e1599bd393b4)，歷史中可見核心檔案曾加入及刪除。 |
+
+A、B 的共同祖先為 [`58fcf5f`](https://github.com/dream1212521-bot/git_demo/commit/58fcf5f8fea009f74358cf1fa689643f46b4395c)。下列七檔全數從 B 的 [`fccd8d0` 檔案樹](https://github.com/dream1212521-bot/git_demo/tree/fccd8d0cb7891fa7928bd614159867f44919e230) 原樣匯入。Git 記錄中的作者為 `Nokto10`。
+
+| 匯入檔案 | B 分支上該路徑的最後提交 |
+| --- | --- |
+| `server/game.py`、`server/player.py`、`server/statistics.py` | [`0e48161`](https://github.com/dream1212521-bot/git_demo/commit/0e48161075156c6472afd04ec289d170a0bfac53) |
+| `server/deck.py` | [`ebb5556`](https://github.com/dream1212521-bot/git_demo/commit/ebb5556d5733c615b5f243e6938d08f2a1f1a097)，由 `serve/` 移到 `server/`。 |
+| `data/rules.json` | [`0cbf1fe`](https://github.com/dream1212521-bot/git_demo/commit/0cbf1fe77829b3f5c303e7d8d6a0f6d33cf3a84a) |
+| `tests/test_deck.py` | [`6333d73`](https://github.com/dream1212521-bot/git_demo/commit/6333d7366e599732d05b7a009a9b4cda03e7f8de) |
+| `tests/test_game.py` | [`fccd8d0`](https://github.com/dream1212521-bot/git_demo/commit/fccd8d0cb7891fa7928bd614159867f44919e230) |
+
+整合變更集中在 `server/server.py` 的正式 CLI 及 `--demo`、`--stats-path`，新增 `tests/test_ab_integration.py`，並更新 README 與 DEVELOPMENT、PROTOCOL、TEST_PLAN、PROJECT_SPEC、PROGRESS。正式入口使用 `game_factory=Game`，每房獨立核心，預設 `auto_bots=True`。程式式注入及 A 的各個 Demo 入口照常運作。
+
+### 雲端驗收結果
+
+環境為 Linux x86-64、Python 3.12.14。新增整合測試以固定種子、暫存戰績檔與真實 TCP 回環執行。原有回歸與新增測試分開執行，也做一次完整探索。
+
+| 測試項目 | 數量與結果 | 耗時 |
+| --- | --- | --- |
+| 匯入七檔後的原有套件基準 | 128/128 通過 | 24.000 秒 |
+| A 通訊協定與網路回歸 | 73/73 通過 | 23.958 秒 |
+| B 牌組與遊戲核心 | 55/55 通過 | 0.106 秒 |
+| 正式 Game 與真實 TCP 整合 | 7/7 通過 | 7.750 秒 |
+| 完整測試探索 | 135/135 通過 | 32.134 秒 |
+| A 的 Demo 單機多程序 TCP | 1 輪通過，含四個獨立 Client 程序 | 2.252 秒 |
+| CLI 入口實跑 | 2 種模式通過。正式入口另以兩個獨立 Client 程序演練建房、開局、出牌、翻牌、戰績及離開。 | 合計 1.742 秒 |
+
+CLI 入口實跑沿用正式模式的系統亂數並指定暫存戰績檔。正式完整對局與多房驗證以固定種子的 7 項測試為準。手動 CLI 與自動化指令見 [測試計畫](TEST_PLAN.md#第十二階段正式-ab-驗收)。Windows 本機複驗已通過，GUI 及跨實體電腦 LAN 仍待驗收。
+
+### Windows 本機驗收結果
+
+- Windows 本機 Python 3.13.6 完整 135 項自動化測試全數通過，耗時 45.685 秒，四 Client 單機多程序 TCP 驗收通過。
+- 正式 Game 經 TCP 完成雙人開局、發牌、出牌、質疑、翻牌、淘汰、結算、返回大廳及再開局驗收。
+- 正式人機加入、自動準備、自動質疑、重新發牌、公私快照版本配對與私人手牌隔離均通過手動驗收。
+- 本階段完成 A＋B 正式遊戲核心整合，正式 GUI 及跨實體電腦 LAN 仍待驗收。
+
 ## 第十一階段　電腦玩家網路通訊
 
 - 遠端基準為 A `74f0694`、B `fccd8d0`、C `66e8549`、`main` `6024b99`。A 驗證 `add_bot`、`remove_bot` 的空 payload 與真人連線綁定，並將規則交給同房 Game。新增公開 `is_bot` 布林欄位，保留舊版快照相容性。

@@ -89,6 +89,78 @@ print("Shared preflight OK (3 JSON examples)")
 
 手動測試用 `python -m tests.test_network_bots --serve-demo` 作為 Server，另用 `python -m tests.network_demo client --host 127.0.0.1 --port 1060 --json` 開啟 Client。房主入房後輸入 `send add_bot {}` 或 `send remove_bot {}`，核對同號回覆及新版 `state.players[].is_bot`。使用另一真人連線測 `not_host`，並驗證另一房無推送。這個入口使用測試替身。
 
+## 第十二階段正式 A＋B 驗收
+
+在專案根目錄執行。原有 A 的 73 項網路與協定回歸使用測試替身，B 的 55 項是核心與牌組測試。新增的 7 項以正式 `Game` 搭配 `TCPServer`、獨立的 `ClientNetwork` 執行回環 TCP。`Random` 種子從 `20261223` 依核心建立順序遞增，包含預設房。每個測試使用自己的暫存戰績檔，由作業系統分配監聽埠。
+
+### Windows PowerShell 自動驗收
+
+```powershell
+Set-Location 'C:\code\git_demo'
+$py = 'C:\code\venv\Scripts\python.exe'
+
+git status --short --branch
+& $py --version
+& $py -X utf8 -m compileall -q server client common tests
+if ($LASTEXITCODE -ne 0) { throw 'Python 編譯檢查失敗' }
+
+& $py -X utf8 -m unittest tests.test_protocol tests.test_network tests.test_network_acceptance tests.test_network_bots tests.test_network_dispatch tests.test_network_room_lifecycle tests.test_network_rooms -v
+if ($LASTEXITCODE -ne 0) { throw 'A 網路回歸失敗' }
+
+& $py -X utf8 -m unittest tests.test_deck tests.test_game -v
+if ($LASTEXITCODE -ne 0) { throw 'B 核心回歸失敗' }
+
+& $py -X utf8 -m unittest tests.test_ab_integration -v --durations 0
+if ($LASTEXITCODE -ne 0) { throw '正式 Game TCP 驗收失敗' }
+
+& $py -X utf8 -m unittest discover -s tests -v --durations 8
+if ($LASTEXITCODE -ne 0) { throw '全套驗收失敗' }
+
+& $py -X utf8 -m tests.network_multiprocess
+if ($LASTEXITCODE -ne 0) { throw '四個獨立 Client 程序的 Demo 驗收失敗' }
+```
+
+依序預期 73、55、7、135 項通過，最後顯示 `單機多程序 TCP 驗收 OK`。最後一條使用 A 的 Demo 測試核心。實測記錄見 [第十二階段進度](PROGRESS.md#第十二階段正式-ab-整合)。
+
+| 正式 TCP 測試 | 驗證內容 |
+| --- | --- |
+| `test_two_humans_complete_match_and_restart` | 兩位真人完整對局，拒絕未準備及非房主開局，確認質疑成功與失敗、翻牌版本、完整結算、私人戰績及再開局。 |
+| `test_three_humans_prepare_and_sync` | 三位真人準備、開局、公私快照同步及 15 張不重複手牌。 |
+| `test_four_humans_fill_room_and_sync` | 四位真人準備、開局、20 張不重複手牌，拒絕超過四席及對局中加入。 |
+| `test_invalid_moves_and_give_up_do_not_reveal_cards` | 拒絕無上一手的質疑、越權、過期、空清單、他人手牌、重複牌與超張數。最終對決拒絕跟牌，放棄時結算且沒有翻牌。 |
+| `test_bots_auto_play_full_match_with_versioned_private_hand` | 一位真人與兩位 Bot 完整對局，驗證增減、Bot 準備、連續版本、真人私牌、戰績、回大廳與回收。 |
+| `test_two_live_rooms_isolate_events_and_share_persisted_totals` | 兩個同時進行的編號房各自結算，驗證玩家、手牌與事件隔離、共用總計、私人戰績及暫存檔內容，兩房清空後均回收。 |
+| `test_host_transfer_disconnect_redeal_and_finish` | 房主主動離開交接，上一手出牌者斷線後免罰重發，再斷線後結算，離線者列入統計且空房可回收。 |
+
+### 正式 Game 手動演練
+
+伺服器終端機在專案根目錄執行。以下每次演練使用獨立戰績檔。
+
+```powershell
+Set-Location 'C:\code\git_demo'
+$py = 'C:\code\venv\Scripts\python.exe'
+$stats = Join-Path $env:TEMP ("git_demo_phase12_" + [guid]::NewGuid().ToString() + ".json")
+& $py -X utf8 -m server.server --host 127.0.0.1 --port 1060 --stats-path $stats
+```
+
+再開兩個 PowerShell 終端機，各自執行下列命令。收到 `connected` 後再輸入遊戲指令。`--json` 可顯示完整回合及手牌欄位。
+
+```powershell
+Set-Location 'C:\code\git_demo'
+& 'C:\code\venv\Scripts\python.exe' -X utf8 -m tests.network_demo client --host 127.0.0.1 --port 1060 --json
+```
+
+1. 房主輸入 `send join {"name":"甲","room_id":""}`，從 `ack.payload.room_id` 取得房號。另一視窗輸入 `send join {"name":"乙","room_id":"0000"}`，將 `0000` 換成實際房號，保留前導零。兩邊確認收到相同大廳 `state`，各自的 `hand.cards` 為空。
+2. 房主先送 `start`，應回 `not_ready`。乙送 `start`，應回 `not_host`。乙輸入 `ready` 後由甲輸入 `start`。從 `state.active_player_id` 和各自的加入 ACK 判斷輪到誰，並比對 `state` 與 `hand` 版本。
+3. 當前玩家輸入 `send play {"round_id":1,"turn_id":1,"card_ids":["A-1"]}`。每次都用最新 `state` 的實際輪次與行動 ID，並從自己的 `hand.cards` 複製 1～3 個實際牌 ID。先用 `["不存在的牌"]` 驗證 `invalid_cards`，再合法出牌。兩邊此時只應看到 `last_play` 的玩家 ID 和張數。
+4. 下一位依最新快照輸入 `send challenge {"round_id":1,"turn_id":2}`。確認指定的牌只在 `reveal.cards` 亮出，兩邊依序收到同版本的 `reveal → state → hand`，結算時再收到 `game_over`。可逐輪重複出一張牌及質疑，直到 `GAME_OVER`。
+5. 要單獨演練放棄，開一場兩人局。首位打三張，下一位跟一張，首位再打完兩張，留下唯一持牌者。該玩家依最新輪次與行動編號輸入 `send give_up {"round_id":1,"turn_id":4}`。預期收到 ACK 與同版本的 `state → hand`。依風險判定，可能重發或結算。這個操作不送 `reveal`。
+6. 兩邊各輸入 `send stats_query {}` 查個人戰績，甲輸入 `send return_lobby {}`，乙再次 `ready`，甲再次 `start`。兩人確認輪次及行動編號向前遞增。各房用完可輸入 `leave`，收到 ACK 及斷線後輸入 `quit`。
+7. 人機演練另開編號房。房主輸入 `send add_bot {}` 後直接 `start`。核對人機 `is_bot` 與 `ready`，由真人依最新可操作版本出牌或質疑，直到結算。單次真人請求可能連續收到數個公私快照版本。
+8. 多房演練再開另一個終端機以空房號建房。確認前一房行動只更新前一房。可在第一房的 `quit` 或關閉視窗觸發對局中斷線，並由另一 Client 觀察房主轉移或結算。最後一位真人離開後，用新連線試加入舊房號，預期 `room_not_found`。
+
+最後在 Server 終端機按 `Ctrl+C`，需要檢視暫存戰績時，在同一終端機執行 `Get-Content $stats -Encoding utf8`。正式展示如需使用預設本機戰績檔，啟動時省略 `--stats-path $stats`。
+
 ## A 網路模組驗收與四人 Demo
 
 基準為 `feature/network@99f6cb0`。以下命令在專案根目錄執行。實際執行結果見 [A 網路模組交付紀錄](PROGRESS.md#a-網路模組交付紀錄)。
