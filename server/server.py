@@ -8,6 +8,8 @@ import socket
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from typing import Protocol, cast
@@ -627,16 +629,27 @@ class TCPServer:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="啟動 TCP Server 的連線測試模式")
+    parser = argparse.ArgumentParser(description="啟動正式遊戲的 TCP Server")
     parser.add_argument("--host", default=DEFAULT_HOST, help="監聽的 IPv4 位址")
     parser.add_argument("--port", default=DEFAULT_PORT, type=int, help="監聽埠（0 為自動選埠）")
+    parser.add_argument("--demo", action="store_true", help="使用原有的最小連線測試核心")
+    parser.add_argument("--stats-path", type=Path, help="正式模式的戰績檔（預設為 logs/game_stats.json）")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("監聽埠必須介於 0 與 65535")
+    if args.demo and args.stats_path is not None:
+        parser.error("--stats-path 僅適用於正式模式")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    server = TCPServer(args.host, args.port)
+    game_factory = None
+    if not args.demo:
+        from server.game import Game
+
+        game_factory = Game if args.stats_path is None else partial(Game, stats_path=args.stats_path)
+
+    logger.info("伺服器模式：%s", "Demo 連線測試" if args.demo else "正式 Game")
     try:
+        server = TCPServer(args.host, args.port, game_factory=game_factory)
         server.serve_forever()
     except KeyboardInterrupt:
         return 0

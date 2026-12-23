@@ -1,6 +1,6 @@
 # JSON 通訊協定與模組介面
 
-本文件為整合草案 v0.1。README 已定義 TCP、UTF-8、每筆 JSON 以換行分隔與預設埠 1060，並暫定 16 KB 上限。以下欄位、錯誤代碼、版本與 Python 簽章為本次提案，可供 A、B、C 製作對應的模擬資料，待全組確認後作為整合基準。
+本文件記錄第十三階段正式 Server 與 Pygame Client 使用的介面。傳輸為 TCP、UTF-8 及每筆 JSON 以 LF 分隔，預設埠 1060，JSON 本體上限 16,384 位元組。
 
 來源 [專案 README（9e08b92）](https://github.com/dream1212521-bot/git_demo/blob/9e08b9260f1cb0cfe9826096ae3a9396f36bcf2c/README.md)
 
@@ -44,19 +44,19 @@
 | `rule_result` | `items: list[RuleItem]`。每項含 `id`、`question`、`answer` 字串 | 請求者 |
 | `stats_result` | `games_total: int, rounds_total: int, player: PlayerStats` | 請求者 |
 
-`PlayerStats` 欄位為 `player_id: str`、`games_played`、`wins`、`plays`、`challenges`、`challenges_won`，後五項為非負整數。結算事件內是本場資料，查詢是統計模組資料。百分比由畫面從計數換算，分母為零時顯示「—」。首版規則選單需控制在單一訊框上限內。
+`PlayerStats` 欄位為 `player_id: str`、`games_played`、`wins`、`plays`、`challenges`、`challenges_won`，後五項為非負整數。結算事件內是本房本場資料，包含中途離線的參賽者。正式 Server 行程中的各房共用同一份戰績檔與 ID 配發。`stats_result.games_total` 和 `rounds_total` 計入各房已結算場次與輪次，`player` 只含請求者本人已結算的累計值。同一連線再開局可累計，重連重新加入會取得新 ID。百分比由畫面從計數換算，分母為零時顯示「—」。首版規則選單需控制在單一訊框上限內。
 
 ## 建立與加入房間
 
 - 房號是四個 ASCII 數字的字串，保留前導零。`room_id` 為空字串時建立編號房。伺服器從 `0000` 起循環搜尋到 `9999`，略過已登記房號，成功送出建房 ACK 才登記及移動搜尋起點。檢查一輪仍無可用房號時回 `room_limit`。
 - 省略 `room_id` 的舊版請求進入共用預設房，成功回覆只有 `player_id`。預設房無公開房號。`ClientNetwork.send("join", {"name": "小林", "room_id": ""})` 用於建房，指定 `"0000"` 則加入該房。GUI 透過 `NetworkEvent` 取得同號 `ack`，保存 `payload.room_id` 和 `payload.player_id`。
 - 格式錯誤回 `invalid_message`，未登記房號回 `room_not_found`，房號用完回 `room_limit`，核心工廠無法建立房間回 `room_unavailable`。房滿、開局及房主規則由核心判定，沿用 `room_full`、`wrong_phase` 等回覆。已入房連線再送 `join` 回 `already_joined`。格式驗證通過後即消耗請求編號，入房失敗重試須用新編號。
-- Server 依連線查房，每房獨立保存核心及玩家對照。同一 `player_id` 可出現在不同房。核心仍接收只有 `name` 的 `join`。公開狀態與私人手牌按來源房間分派，加入前仍可查詢規則。
-- 整合端用 `TCPServer(game_factory=...)` 提供每次建立獨立核心的工廠。單一 `game=` 只供舊版預設房使用。C 的 Drive 展示版使用平面封包與 `welcome`，正式串接須調整為本文件的 JSON 封套與同號 `ack`。正式多房戰績隔離仍待驗收。
+- Server 依連線查房，每房獨立保存核心及玩家對照。不同房間可使用相同的快照版本。正式 Game 在各房共用戰績檔時會統一分配玩家 ID，其他注入核心仍可能於不同房回傳相同 ID。核心仍接收只有 `name` 的 `join`。公開狀態與私人手牌按來源房間分派，加入前仍可查詢規則。
+- 正式入口使用 `TCPServer(game_factory=Game)`，預設房及每個編號房各自建立核心。指定戰績檔時仍由工廠為各房建立 Game，並共用指定檔案。測試可繼續注入核心，單一 `game=` 只供共用預設房使用。
 
 ## 房間生命週期與事件歸屬
 
-- 成功送出 `join` ACK 的編號房才接受其他連線加入。每個連線綁定一個房間實例與玩家 ID。不同房間可以有相同 `player_id`、`state_version`、`round_id` 及 `turn_id`。
+- 成功送出 `join` ACK 的編號房才接受其他連線加入。每個連線綁定一個房間實例與玩家 ID。不同房間可以有相同 `state_version`、`round_id` 及 `turn_id`。回收後以同一房號重新建房也會從新核心的版本開始。
 - 成功 `leave` 由核心處理一次，A 解除身分綁定、回覆 ACK 並關閉連線。EOF、Socket 寫入失敗及停機清理則在解除綁定後，對原房核心呼叫一次 `disconnect()`。房主轉移、淘汰及勝負由核心判定。
 - 最後一位真人解除綁定時移除編號房登記。既有離線清理由原房核心完成，清理結果只對仍在冊的來源房發布。共用預設房保留。重新加入已回收且尚未分配的房號回 `room_not_found`。
 - 已回收的房號可循環重用，工廠須建立新的 `Game`。伺服器比對房間實例是否仍為登記中的同一個物件，再發布 `state`、`reveal`、`hand` 或 `game_over`。舊連線的事件及已失效房間的推送不會轉交給同號新房。
@@ -68,7 +68,7 @@
 - Game 負責房主與大廳權限及四人上限。B 的 `fccd8d0` 在無指定目標時移除最後加入的 Bot，沒有 Bot 時回 `no_bot`。可能的規則錯誤包括 `not_host`、`wrong_phase`、`room_full` 及 `no_bot`。
 - 新版 `PublicPlayer.is_bot` 為布林值。A 可接受整份舊版快照皆省略 `is_bot`，或整份新版快照每個座位均帶布林 `is_bot`。混用兩種形狀、非布林值及白名單之外欄位會使該快照及同版本手牌略過。C 可用 `row.get("is_bot", False)` 顯示舊版資料。
 - Bot 是核心座位。A 只向同房已綁定真人連線寫入，手牌依真人 ID 及版本配對。最後一位真人離開時回收編號房，即使核心仍有 Bot。
-- 正式串接先採 B 的 `Game(auto_bots=True)`。B 可在同一次 `GameResult` 附上連續自動回合的公私事件，A 依版本分派，原請求只回覆一次。A 的延遲排程待另行約定。
+- 正式入口採 B 預設的 `Game(auto_bots=True)`。B 可在同一次 `GameResult` 附上連續自動回合的公私事件，A 依版本分派，原請求只回覆一次。第十二階段採核心同步推進。
 
 ## 快照與錯誤
 
@@ -78,6 +78,13 @@
 - A 回報 `invalid_json`（含無效 UTF-8）、`invalid_message`（錯誤型別或欄位）、`unknown_type`、`duplicate_request` 及 `message_too_large`。錯誤 JSON 與封套可略過該筆後繼續。超限視為致命錯誤，送錯誤後關閉，連線已失效時直接清理。EOF 時有未結尾資料，以不完整訊框記錄並關閉。
 - B 回報 `already_joined`、`not_joined`、`room_full`、`wrong_phase`、`not_host`、`not_enough_players`、`not_ready`、`not_your_turn`、`stale_turn`、`invalid_cards`、`no_last_play` 或 `unknown_rule`。失敗的遊戲操作不改變狀態，也不推出新快照。同號或倒退的 `request_id` 由 A 拒絕。若用新請求編號送出過期回合或行動，B 回覆 `stale_turn`。
 - `give_up` 成功回同號 `ack`，保留玩家連線，依核心結果送新 `state`、同版本私人 `hand` 及適用的 `game_over`。只有實際質疑才送 `reveal`。仍連線的觀戰者收到公開狀態及空手牌。離線座位可以保留在公開快照，但已關閉的連線不收推送。
+
+### 正式 GUI 的版本處理
+
+- GUI 將 `join` 的同號 ACK 用於保存 `player_id` 與房號，收到公私快照配對後才顯示大廳。送出的操作由 `request_id` 對應 ACK、錯誤或查詢結果。
+- `reveal → state → hand → game_over` 依線上順序呈現。Bot 連續行動可能一次帶回多組事件，GUI 按版本播放翻牌並套用快照。遊戲操作 ACK 與其後的配對快照皆處理後，GUI 才能再次送出行動。同號 `error` 會解除該操作的等待。
+- `give_up` 只會收到適用的快照與結算。GUI 以最終對決前後同一位玩家公開的風險遞增顯示放棄結果，牌面維持覆蓋。
+- 動畫只影響呈現時點。離房、斷線與查詢回覆由 GUI 即時處理。新連線使用自己的房號、身分、版本與事件佇列。
 
 ### 出牌與畫面模擬資料
 
@@ -91,9 +98,9 @@
 
 ## Python 模組介面
 
-下列簽章是給各分支實作的合約。`common/protocol.py` 提供資料型別及解碼器。正式 Game 與 GUI 的編號房間串接仍待驗收。
+下列簽章是給各分支實作的合約。`common/protocol.py` 提供資料型別及解碼器。正式 Game 與 Pygame Client 的編號房串接已在雲端驗收。
 
-| 檔案 | 提案介面與責任 |
+| 檔案 | 介面與責任 |
 | --- | --- |
 | `common/constants.py` | 共用預設主機、埠、長度、人數、牌型、牌組、階段與出牌限制。 |
 | `common/protocol.py`（A） | `encode_message(message: Message) -> bytes`，輸出含 LF 的訊框。 `MessageDecoder.feed(chunk: bytes) -> list[Message \| FrameIssue]` 按接收順序回傳完整訊框或錯誤，並保留未完成的尾端。 `MessageDecoder.finish() -> FrameIssue \| None` 在 EOF 取出不完整訊框錯誤（`invalid_message`）。編碼時拒絕無效封套、無效 JSON 值或超長資料，拋出 `ValueError`。 |

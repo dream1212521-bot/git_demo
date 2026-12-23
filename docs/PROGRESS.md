@@ -1,5 +1,117 @@
 # 開發進度與跨電腦交接
 
+## 最終版本整合與驗收
+
+- 2026/12/23，完成 `main` 與 `integration/final` 的正式合併準備。
+- 保留 A、B、C 各組員的開發及提交歷史。
+- GUI 合併衝突採用已完成 Windows 驗收的正式整合版本，保留字型相容性修正。
+- 合併候選版本完整 145 項自動化測試全數通過，耗時 56.837 秒。
+- 四 Client 單機多程序 TCP 驗收通過。
+- 本機回環位址與實體網卡 IPv4 的四 Client 多程序 TCP 測試皆通過。
+- 正式 GUI 真人對局、人機對局、私人手牌隔離、多房間及房間生命週期均已完成 Windows 手動驗收。
+- 跨實體電腦 LAN 驗收留待 2026/12/24 教室現場進行。
+
+## 第十三階段正式 ABC GUI 整合
+
+### 已查證的來源與檔案
+
+| 項目 | 2026/12/23 查核結果 |
+| --- | --- |
+| A `feature/network` | [`a77a982`](https://github.com/dream1212521-bot/git_demo/commit/a77a98250a1c7e01c8412666e8a2c3d5c3d48fe2) 已合入當時的 `main`。第十二階段的 A 網路來源仍是 [`15dcf83`](https://github.com/dream1212521-bot/git_demo/commit/15dcf830fc6007fd2f3daf946440511b14752ae3)。 |
+| B `feature/game` | [`fccd8d0`](https://github.com/dream1212521-bot/git_demo/commit/fccd8d0cb7891fa7928bd614159867f44919e230)，原樣匯入已記在 [`3022487`](https://github.com/dream1212521-bot/git_demo/commit/3022487ce66f7f76e2ac610f2289a4ed03ca6f4d)。 |
+| C `feature/gui` | [`a5deb8d`](https://github.com/dream1212521-bot/git_demo/commit/a5deb8d755e0a353206494d05536b65b821d4e7a)，兩個 GUI 檔首次加入於 [`36738ac`](https://github.com/dream1212521-bot/git_demo/commit/36738ac23c418d479251eba5577ce986d08f4dfe)，第十三階段從最新檔案樹匯入。 |
+| `main` | 最新為 [`d06e935`](https://github.com/dream1212521-bot/git_demo/commit/d06e935309faddb73ba08ab05b140f030be939d0)，包含原先回報的 [`8192e72`](https://github.com/dream1212521-bot/git_demo/commit/8192e727ba5ba26812f12fb7dc7b8b17d6f77739)。 |
+| `integration/final` | [`6f9681f`](https://github.com/dream1212521-bot/git_demo/commit/6f9681f0782ffa88d899851d6bedc768d3a18171)，本階段固定基準。 |
+
+最新 `main` 與整合基準的檔案樹相差 11 檔。兩個 GUI 檔與 C 最新來源的 Git blob 相同。`example.py` 差異為歷史測試註解，其餘差異為第十二階段的正式 Server、整合測試及六份文件。整合工作樹選擇性匯入 C 的兩檔，正式 Server、網路層、遊戲核心及原有 135 項測試沿用基準。C 最新提交的 Git 作者為 `Nokto10`，兩份原樣檔案與整合版分開交付。
+
+| 檔案 | 第十三階段變更 |
+| --- | --- |
+| `client/client.py` | 由 C 匯入。接收同號回覆、按序保留 Bot 批次與公私快照、處理動畫中的控制回覆、移除房主自動準備、顯示放棄後的風險、核對連線端點。 |
+| `client/ui.py` | 由 C 匯入。依正式條件啟用開局、使用實際 IP 與埠、同步輸入狀態、呈現最終對決及結算。沿用 C 版面與素材缺省畫法。 |
+| `tests/test_gui_integration.py` | 新增 7 項 Pygame 測試。 |
+| `README.md`、`docs/PROTOCOL.md`、`docs/DEVELOPMENT.md`、`docs/PROJECT_SPEC.md`、`docs/TEST_PLAN.md`、`docs/PROGRESS.md` | 更新正式用法、版本與畫面規格、實測範圍及 LAN 計畫。 |
+
+### 雲端實測
+
+環境為 Linux x86-64、Python 3.12.14、Pygame 2.6.1、SDL 2.28.4。正式自動化與視窗演練皆指定暫存戰績檔。
+
+| 檢查 | 實際結果 | 耗時 |
+| --- | --- | --- |
+| Python 編譯與 Git 差異檢查 | 通過 | — |
+| 原有第十二階段回歸 | 135/135 通過 | 31.592 秒 |
+| Pygame 無頭整合 | 7/7 通過 | 8.023 秒 |
+| 完整 unittest | 142/142 通過，沒有跳過 | 40.173 秒 |
+| A 的 Demo 單機多程序 TCP | 一輪通過，含四個獨立 Client 程序 | 2.659 秒 |
+| 實際 Linux X11 視窗 | 一個正式 Server、兩個獨立 Pygame 程序完成操作抽驗 | — |
+
+實際視窗確認兩位真人建房與入房、非房主準備、房主開局、各自手牌、蓋牌、質疑翻牌、風險、對局中離房結算、本人戰績、返回大廳，以及一位真人與一位 Bot 開局後的 Bot 自動質疑。完整真人局、四真人同步、人機完整對局、放棄質疑與多版本逐項檢查由無頭測試驗收。Windows 本機 GUI 驗收已完成，跨實體電腦 LAN 仍待第十四階段驗收。[GUI 操作及驗收步驟](TEST_PLAN.md#第十三階段正式-gui-驗收) · [第十四階段 LAN 計畫](TEST_PLAN.md#第十四階段跨實體電腦-lan-驗收計畫)
+
+### Windows 字型相容性修正
+
+- Windows Python 3.13.6、Pygame 2.6.1 初次執行完整 142 項測試時，7 項 GUI 測試因 Pygame 系統字型搜尋發生 TypeError 而失敗。
+- 修正 `client/ui.py` 的字型載入機制，Windows 優先直接載入可用中文字型，並加入跨平台字型備援，不修改 Windows 登錄檔或 Pygame 套件。
+- 新增 3 項字型相容性回歸測試，原有 142 項測試完整保留。
+- 雲端修正後完整 145 項測試全數通過，耗時 38.887 秒。
+
+### Windows 本機驗收結果
+
+- 2026/12/23，Windows、Python 3.13.6、Pygame 2.6.1。
+- 完整 145 項自動化測試全數通過，耗時 56.080 秒。
+- 四 Client 單機多程序 TCP 驗收通過。
+- 正式 GUI 繁體中文、中文暱稱及遊戲畫面顯示正常。
+- 真人完整對局、人機混合對局、準備與開局、出牌、質疑、翻牌、結算、戰績及再次開局均通過手動驗收。
+- 離房、斷線、房主轉移、含 Bot 房間回收及多房間隔離驗收通過。
+- 第十三階段 A＋B＋C 正式 GUI 整合及 Windows 本機驗收完成。跨實體電腦 LAN 留待第十四階段驗收。
+
+## 第十二階段正式 A＋B 整合
+
+### 已查證的分支與來源
+
+2026/12/23 查核 GitHub 分支及共同規格。雲端獨立工作樹使用本機 `integration/final`，以 A 的完整專案為基準。
+
+| 分支 | 查核結果 |
+| --- | --- |
+| A `feature/network` | [`15dcf83`](https://github.com/dream1212521-bot/git_demo/commit/15dcf830fc6007fd2f3daf946440511b14752ae3)，完整專案及共同規格。 |
+| B `feature/game` | [`fccd8d0`](https://github.com/dream1212521-bot/git_demo/commit/fccd8d0cb7891fa7928bd614159867f44919e230)，八個檔案，包含此次匯入的七檔與 B 的 `example.py`。從 A 比對到 B 的檔案樹會列出 37 個刪除項目。 |
+| C `feature/gui` | [`36738ac`](https://github.com/dream1212521-bot/git_demo/commit/36738ac23c418d479251eba5577ce986d08f4dfe)，包含 `client/client.py`、`client/ui.py` 及 `example.py`。 |
+| `main` | [`6024b99`](https://github.com/dream1212521-bot/git_demo/commit/6024b998d0bd88c46ab74953bea7e1599bd393b4)，歷史中可見核心檔案曾加入及刪除。 |
+
+A、B 的共同祖先為 [`58fcf5f`](https://github.com/dream1212521-bot/git_demo/commit/58fcf5f8fea009f74358cf1fa689643f46b4395c)。下列七檔全數從 B 的 [`fccd8d0` 檔案樹](https://github.com/dream1212521-bot/git_demo/tree/fccd8d0cb7891fa7928bd614159867f44919e230) 原樣匯入。Git 記錄中的作者為 `Nokto10`。
+
+| 匯入檔案 | B 分支上該路徑的最後提交 |
+| --- | --- |
+| `server/game.py`、`server/player.py`、`server/statistics.py` | [`0e48161`](https://github.com/dream1212521-bot/git_demo/commit/0e48161075156c6472afd04ec289d170a0bfac53) |
+| `server/deck.py` | [`ebb5556`](https://github.com/dream1212521-bot/git_demo/commit/ebb5556d5733c615b5f243e6938d08f2a1f1a097)，由 `serve/` 移到 `server/`。 |
+| `data/rules.json` | [`0cbf1fe`](https://github.com/dream1212521-bot/git_demo/commit/0cbf1fe77829b3f5c303e7d8d6a0f6d33cf3a84a) |
+| `tests/test_deck.py` | [`6333d73`](https://github.com/dream1212521-bot/git_demo/commit/6333d7366e599732d05b7a009a9b4cda03e7f8de) |
+| `tests/test_game.py` | [`fccd8d0`](https://github.com/dream1212521-bot/git_demo/commit/fccd8d0cb7891fa7928bd614159867f44919e230) |
+
+整合變更集中在 `server/server.py` 的正式 CLI 及 `--demo`、`--stats-path`，新增 `tests/test_ab_integration.py`，並更新 README 與 DEVELOPMENT、PROTOCOL、TEST_PLAN、PROJECT_SPEC、PROGRESS。正式入口使用 `game_factory=Game`，每房獨立核心，預設 `auto_bots=True`。程式式注入及 A 的各個 Demo 入口照常運作。
+
+### 雲端驗收結果
+
+環境為 Linux x86-64、Python 3.12.14。新增整合測試以固定種子、暫存戰績檔與真實 TCP 回環執行。原有回歸與新增測試分開執行，也做一次完整探索。
+
+| 測試項目 | 數量與結果 | 耗時 |
+| --- | --- | --- |
+| 匯入七檔後的原有套件基準 | 128/128 通過 | 24.000 秒 |
+| A 通訊協定與網路回歸 | 73/73 通過 | 23.958 秒 |
+| B 牌組與遊戲核心 | 55/55 通過 | 0.106 秒 |
+| 正式 Game 與真實 TCP 整合 | 7/7 通過 | 7.750 秒 |
+| 完整測試探索 | 135/135 通過 | 32.134 秒 |
+| A 的 Demo 單機多程序 TCP | 1 輪通過，含四個獨立 Client 程序 | 2.252 秒 |
+| CLI 入口實跑 | 2 種模式通過。正式入口另以兩個獨立 Client 程序演練建房、開局、出牌、翻牌、戰績及離開。 | 合計 1.742 秒 |
+
+CLI 入口實跑沿用正式模式的系統亂數並指定暫存戰績檔。正式完整對局與多房驗證以固定種子的 7 項測試為準。手動 CLI 與自動化指令見 [測試計畫](TEST_PLAN.md#第十二階段正式-ab-驗收)。Windows 本機複驗已通過，GUI 及跨實體電腦 LAN 仍待驗收。
+
+### Windows 本機驗收結果
+
+- Windows 本機 Python 3.13.6 完整 135 項自動化測試全數通過，耗時 45.685 秒，四 Client 單機多程序 TCP 驗收通過。
+- 正式 Game 經 TCP 完成雙人開局、發牌、出牌、質疑、翻牌、淘汰、結算、返回大廳及再開局驗收。
+- 正式人機加入、自動準備、自動質疑、重新發牌、公私快照版本配對與私人手牌隔離均通過手動驗收。
+- 本階段完成 A＋B 正式遊戲核心整合，正式 GUI 及跨實體電腦 LAN 仍待驗收。
+
 ## 第十一階段　電腦玩家網路通訊
 
 - 遠端基準為 A `74f0694`、B `fccd8d0`、C `66e8549`、`main` `6024b99`。A 驗證 `add_bot`、`remove_bot` 的空 payload 與真人連線綁定，並將規則交給同房 Game。新增公開 `is_bot` 布林欄位，保留舊版快照相容性。

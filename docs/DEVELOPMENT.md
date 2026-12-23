@@ -8,20 +8,21 @@
 | `feature/network`（A） | TCP、JSON 編解碼、連線身分、請求分派與公開／私人訊息 |
 | `feature/game`（B） | 牌組、玩家與回合、質疑、淘汰、勝負、規則問答與統計 |
 | `feature/gui`（C） | 連線表單、大廳、遊戲桌面、結算畫面與介面素材 |
+| `integration/final` | 整合主線以 A 為基準，選擇性匯入 B 的正式 Game 和 C 的 GUI |
 
 從專案根目錄執行 Python。三人依 `PROJECT_SPEC.md` 和 `PROTOCOL.md` 開發。A 與 B 以 `GameResult` 對接，A 與 C 以 `NetworkEvent` 對接。B 可用指定牌組和可控制的亂數測試。C 可用協定中的 `state` 與自己玩家的 `hand` 先做畫面。
 
-## 三人共同確認
+## 共同規格與交接
 
-下表是尚待確認的提案。確認後更新對應的規格或協定，再同步各分支。
+各分支共用下列行為，詳細欄位見 `PROTOCOL.md`。
 
-| 議題 | 先確認的行為 |
+| 議題 | 行為與驗收重點 |
 | --- | --- |
-| 大廳、斷線、再開局 | 驗證房主轉移、全員含房主須準備、對局中斷線即淘汰及無法續局時免罰重發。提案為最後一條已加入的連線離開後，清空房間並回到可加入的 `LOBBY`。 |
+| 大廳、斷線、再開局 | 房主可直接開局，其餘真人須準備，人機自動準備。對局中斷線會淘汰，無法續局時免罰重發。最後一位真人離開時回收編號房，保留共用預設房。 |
 | 行動與判定 | 依新版規則驗證安全下莊、最終對決、風險累計與淘汰。 |
-| 快照和畫面切換 | 確認 `ROUND_START` 和 `RESOLUTION` 是否只在核心使用。A 依序送 `reveal → state → hand → game_over` 中適用的訊息。C 等到同版本的 `state` 與 `hand` 才開放操作，且能在收到新輪快照後繼續顯示翻牌結果。 |
+| 快照和畫面切換 | `ROUND_START` 和 `RESOLUTION` 為核心過渡階段，正式推送穩定快照。A 依序送 `reveal → state → hand → game_over` 中適用的訊息。C 等到同版本的 `state` 與 `hand` 才開放操作，且能在收到新輪快照後繼續顯示翻牌結果。 |
 | 請求、錯誤和介面 | 確認連線內請求編號的消耗時點、可恢復的格式錯誤、超限關閉、EOF 記錄、`leave` 的回覆與關閉順序，以及 `GameResult`、`NetworkEvent` 的簽章。`FrameIssue` 供解碼器回報，A 依代碼填入線上 `error.message`。 |
-| 規則問答與統計 | `RuleItem`、`PlayerStats` 目前以文件定義。B、C 確認欄位、統計範圍及展示所需資料，A 確認單筆回覆大小。 |
+| 規則問答與統計 | `RuleItem`、`PlayerStats` 用協定欄位傳送。結算採本房本場戰績，查詢採共用總計及本人累計。 |
 
 ## 開發環境
 
@@ -64,7 +65,9 @@ Pygame 2.6.1 有 CPython 3.13 的 Windows x86 與 x64 wheel。實際安裝結果
 
 ### 串接 B 的 Game
 
-`TCPServer(host=..., port=..., game=...)` 接受具有下列兩個方法的核心。Game 就緒後，依 B 的實際建構參數建立 `game`，再交給 Server。
+`python -m server.server` 啟動正式 Game。正式入口將工廠傳給 TCPServer，預設房與每個編號房各自呼叫工廠。B 預設 `auto_bots=True`，單次請求可能產生多個版本。正式戰績預設寫入 `logs/game_stats.json`，CLI 演練可用 `--stats-path` 指定暫存檔。
+
+以下的注入範例供單房測試使用。多房正式啟動使用 `TCPServer(host="127.0.0.1", port=1060, game_factory=Game)`。
 
 ```python
 from collections.abc import Mapping
@@ -111,11 +114,11 @@ def join_result(
 | `GameResult.public_messages` | 供已加入的連線廣播，使用 `reveal`、`state`、`game_over`。公開快照採 `PublicState`，未翻牌的 `last_play` 只含出牌者 ID 和張數。 |
 | `GameResult.private_messages` | 用真正的玩家 ID 分組，每人只放自己的 `hand`。推送一律使用 `request_id=None`。每份 `state` 都需在同一個結果裡為各收件玩家附上同版本 `hand`，空手也附空清單。版本配對缺漏時，Server 會略過該玩家的版本推送。 |
 
-`serve_forever()` 包含啟動及關閉。程式式啟停可用 `start()` 取得實際監聽位址與埠，再由外層流程呼叫 `close()`。重新啟動時建立新的 `TCPServer` 實例。未注入核心的 `python -m server.server` 使用內建連線測試替身；四人狀態與手牌展示的入口見 [Demo 指南](TEST_PLAN.md#a-網路模組驗收與四人-demo)。
+`serve_forever()` 包含啟動及關閉。程式式啟停可用 `start()` 取得實際監聽位址與埠，再由外層流程呼叫 `close()`。重新啟動時建立新的 `TCPServer` 實例。程式直接呼叫 `TCPServer()` 或 CLI 指定 `--demo` 時，使用原有內建連線替身。四人固定快照 Demo 仍由 `python -m tests.network_demo server` 啟動，見 [Demo 指南](TEST_PLAN.md#a-網路模組驗收與四人-demo)。
 
 整合時先以命令列 Client 驗證加入、滿房、準備、開始、出牌、質疑、離開及斷線。比對請求與回覆編號、各人的版本序列、只對持有人送出的手牌，以及 `reveal` 之前的公開資訊。再確認真正的房主轉移、重開局和 Game 錯誤碼。房間、回合、牌權和勝負由 B 管理，A 管理連線身分、格式驗證、訊框與傳送。
 
-第九階段先確認 B 已將 `serve/` 修正為 `server/`，並在同一暫存版本用正式核心驗證放棄後的重發與結算。由 B 判定是否允許 `give_up`，A 以連線身分轉交請求並分派回覆。既有 DemoGame 供網路展示，正式玩法另行驗收。
+第九階段先確認 B 已將 `serve/` 修正為 `server/`，並在同一暫存版本用正式核心驗證放棄後的重發與結算。由 B 判定是否允許 `give_up`，A 以連線身分轉交請求並分派回覆。既有 DemoGame 保留供網路展示。第十二階段正式複驗見 [測試計畫](TEST_PLAN.md#第十二階段正式-ab-驗收)。
 
 ### 串接 C 的 GUI
 
@@ -128,100 +131,17 @@ def join_result(
 | `message` 的 `ack`、`error`、`rule_result` | 同號 ACK 結束待處理操作。錯誤依 `payload.code` 處理，顯示 `message`。`request_id=None` 表示無法對應單一請求。`rule_result.payload.items` 供規則畫面顯示。 |
 | `message` 的 `state`、`hand` | 公開玩家列表和自己的手牌分開暫存。收到同版本的一對才用於遊戲畫面。依階段、`active_player_id` 和自己的 `player_id` 決定按鈕狀態。 |
 
-GUI 主迴圈每幀呼叫 `poll_network()`，並用 `current_snapshot` 顯示已配對的快照。以下範例把連線狀態、規則結果和錯誤文字保留給畫面層使用。
+正式 GUI 每幀呼叫 `LiarsBarApp.process_network_messages()`，從 A 的 `ClientNetwork.events` 取出事件。連線回覆與離房、斷線即時處理。牌桌推送和遊戲操作 ACK 依收到順序進入畫面佇列，`state` 與 `hand` 配對後一起套用。翻牌動畫期間，主迴圈仍處理輸入、網路事件與畫面繪製。
 
-```python
-from queue import Empty
-
-from client.network import ClientNetwork
-
-network = ClientNetwork()
-pending = {}
-nickname = "小青"
-player_id = None
-state = hand = current_snapshot = None
-rules = []
-status = "disconnected"
-detail = None
-
-
-def reset_session():
-    global player_id, state, hand, current_snapshot, rules
-    pending.clear()
-    player_id = state = hand = current_snapshot = None
-    rules = []
-
-
-def open_connection(host, port=1060):
-    global status, detail
-    network.close()
-    reset_session()
-    status, detail = "connecting", None
-    network.connect(host, port)
-
-
-def send_request(kind, payload):
-    global detail
-    try:
-        number = network.send(kind, payload)
-    except (ConnectionError, ValueError) as error:
-        detail = str(error)
-        return
-    pending[number] = kind
-
-
-def poll_network():
-    global player_id, state, hand, current_snapshot, rules, status, detail
-    for _ in range(64):
-        try:
-            event = network.events.get_nowait()
-        except Empty:
-            break
-        if event["kind"] == "connected":
-            status, detail = "joining", None
-            send_request("join", {"name": nickname})
-            continue
-        if event["kind"] in {"connect_failed", "disconnected"}:
-            reset_session()
-            status, detail = event["kind"], event["detail"]
-            continue
-
-        message = event["message"]
-        kind, payload = message["type"], message["payload"]
-        if kind in {"ack", "error", "rule_result", "stats_result"}:
-            request_kind = pending.pop(message["request_id"], None)
-            if kind == "ack" and request_kind == "join":
-                player_id, status = payload["player_id"], "joined"
-            elif kind == "ack" and request_kind == "leave":
-                status = "leaving"
-            elif kind == "error":
-                detail = payload["message"]
-                if request_kind == "join":
-                    status = "join_failed"
-            elif kind == "rule_result":
-                rules = payload["items"]
-        elif kind == "state":
-            if state is None or payload["state_version"] >= state["state_version"]:
-                state = payload
-        elif kind == "hand":
-            if hand is None or payload["state_version"] >= hand["state_version"]:
-                hand = payload
-
-        if (status == "joined" and state is not None and hand is not None
-                and state["state_version"] == hand["state_version"]):
-            current_snapshot = (state, hand)
-        else:
-            current_snapshot = None
-```
-
-出牌請求使用目前 `state` 的 `round_id`、`turn_id` 及選中的 `card_ids`。質疑請求只帶 `round_id`、`turn_id`。兩種操作都應等到 `state` 與 `hand` 已配對且輪到自己，再依畫面狀態提供操作。`reveal` 及 `game_over` 可依各自版本交給畫面事件處理，`stats_result` 可交給統計視圖。等待期間保留 GUI 事件迴圈，重連後使用新的請求編號與玩家身分。TCP 尚未收到回覆時，GUI 無法判定 Server 是否已執行該請求，避免把舊請求自動重送到新連線。
-
-GUI 整合至少驗證連線失敗、加入遭拒後再次加入、配對快照才可操作、正常離開、Server 斷線以及重新連線後舊事件已清空。
-
-放棄質疑以 `send_request("give_up", {"round_id": state["round_id"], "turn_id": state["turn_id"]})` 傳送。C 使用已配對的 `PLAYER_TURN` 快照。輪到自己、自己是唯一仍連線且存活的持牌者，且有他人的 `last_play` 時，畫面提供質疑與放棄。B 驗證所有操作。`connected=true` 且 `alive=false` 表示可觀戰。用 `risk_stage` 更新風險格，並在新回合換成同版本手牌。
+使用當前的 `round_id`、`turn_id` 與選中的 `card_ids` 組合出牌請求。出牌、質疑及放棄質疑只對當前玩家開放。發送後，同號 ACK 與後續的配對快照都到齊才恢復操作。收到同號錯誤會解除等待並顯示原因。離房或斷線會清除遊戲版本、身份和待播畫面事件，重連使用新請求編號與新身分。
 
 ### 人機通訊交接
 
 - B 的 `fccd8d0` 以既有的 `Game.handle()` 接收 `add_bot` 與 `remove_bot`。正式整合先使用 `TCPServer(game_factory=Game)` 與 B 預設的 `auto_bots=True`。一個請求可回多個狀態版本，A 依版本分派且只送一份直接回覆。若將來改成 `auto_bots=False`，再約定 `pending_bot_turn()`、`execute_bot_turn()`、延遲時間、房間實例、回合檢查及停機取消。
 - C 在已加入的大廳以 `ClientNetwork.send("add_bot", {})` 或 `ClientNetwork.send("remove_bot", {})` 送出。按鈕可參考房主、階段及座位數。畫面以同號回覆和快照為準，從 `players` 讀取 `is_bot`，舊版缺欄位時可預設為 `False`。
-- C 的 Drive 展示版仍須改接 A 的 `payload`、`request_id`、同號 `ack` 和快照版本。正式開局規則已確認採用 B 現行設計：房主不需手動準備，其餘真人玩家須完成準備，人機玩家自動準備，並由房主開始遊戲。C 須依此規則調整 GUI 按鈕與操作條件。
+### 第十三階段 GUI 接入
+
+- 以已驗收的 [A＋B 基準](https://github.com/dream1212521-bot/git_demo/commit/6f9681f0782ffa88d899851d6bedc768d3a18171) 為起點，選擇性匯入 C 的 `client/client.py` 和 `client/ui.py`。原樣來源由獨立檔案或 Git 提交保存，整合修改另記錄。 [C 的來源提交](https://github.com/dream1212521-bot/git_demo/commit/a5deb8d755e0a353206494d05536b65b821d4e7a)
+- 房主按鈕依房主權限、2～4 席與其他真人的準備狀態啟用。非房主可準備或取消準備，Bot 在核心中自動準備。「再玩一場」只有在非房主明確點擊時才登記回大廳後自動準備。
+- Bot 仍由正式 Game 同步推進。GUI 只調整畫面播放節奏，普通 Bot 快照已有後續事件時縮短停留。每次翻牌以伺服器事件呈現，並保留下一份同版本快照及結算。
+- 本階段使用 C 內建的素材缺省畫法。正式 CLI 為 `python -m server.server`，GUI CLI 為 `python -m client.client [host] [port]`。本機演練與跨電腦計畫見 [測試計畫](TEST_PLAN.md#第十三階段正式-gui-驗收)。
