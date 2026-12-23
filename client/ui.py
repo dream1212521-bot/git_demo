@@ -685,7 +685,7 @@ class LobbyScreen:
         me = next((p for p in st["players"] if p["id"] == self.app.my_id), None) if st else None # 找出自己
         return bool(me and me.get("ready"))
 
-    # 房主能不能開始 (2 人以上，而且房主以外的真人都已準備)
+    # 房主能不能開始 (2 人以上，而且包含房主在內的每個人都已準備)
     def can_start(self) -> bool:
         st = self.app.room_state
         if not st or len(st["players"]) < 2: # 不到 2 人
@@ -803,9 +803,9 @@ class TableScreen:
         self.btn_play = pygame.Rect(WIDTH - 195, HEIGHT - 145, 165, 48) # 右下角出牌按鈕
         self.btn_liar = pygame.Rect(WIDTH - 195, HEIGHT - 82, 165, 48) # 右下角抓謊按鈕
         self.btn_play_again = pygame.Rect(WIDTH // 2 - 415, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「再玩一場」
-        self.btn_stats = pygame.Rect(WIDTH // 2 - 205, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「我的戰績」
-        self.btn_back_lobby = pygame.Rect(WIDTH // 2 + 5, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「返回房間大廳」
-        self.btn_over_leave = pygame.Rect(WIDTH // 2 + 215, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「退出房間」
+        self.btn_stats = pygame.Rect(WIDTH // 2 + 5, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「我的戰績」
+        self.btn_back_lobby = pygame.Rect(WIDTH // 2 + 215, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「返回房間大廳」
+        self.btn_over_leave = pygame.Rect(WIDTH // 2 - 205, HEIGHT // 2 + 150, 190, 52) # 結算畫面的「退出房間」
         self.card_rects: list = [] # 每張手牌的位置 (點擊選牌時用)
 
     # ---------------- 狀態查詢 ----------------
@@ -968,7 +968,9 @@ class TableScreen:
         st = app.room_state
         if not st:
             return
-        ui.blit_center(canvas, ui.text(ui.font_lg, f"本局目標牌：{st['target_card']}", GOLD), (WIDTH // 2, 218)) # 目標牌
+        if not st["target_card"]: # 結算時沒有目標牌，桌面中間不顯示資訊
+            return
+        ui.blit_center(canvas, ui.text(ui.font_lg, f"本輪目標牌：{st['target_card']}", GOLD), (WIDTH // 2, 218)) # 目標牌
         if app.last_liar_summary: # 有上一次抓謊的結果
             ui.blit_center(canvas, ui.text(ui.font_xs, app.last_liar_summary, (255, 225, 150)), (WIDTH // 2, 254)) # 顯示摘要
 
@@ -1048,7 +1050,9 @@ class TableScreen:
             x += cols[3][1]
             canvas.blit(ui.text(ui.font_sm, f"{p.get('challenges', 0)}（{p.get('challenge_success', 0)}）", WHITE), (x, y))
             y += 46
-        ui.button(canvas, self.btn_play_again, "再玩一場", BLUE) # 再玩一場
+        ui.button(canvas, self.btn_play_again, "已登記" if app.want_ready else "再玩一場", BLUE) # 再玩一場
+        if app.want_ready: # 按過了：按鈕外框亮金色
+            pygame.draw.rect(canvas, GOLD, self.btn_play_again.inflate(8, 8), 4, border_radius=12)
         ui.button(canvas, self.btn_stats, "我的戰績", PURPLE) # 查詢累計戰績
         if app.stats_data:
             record = app.stats_data["player"]
@@ -1092,9 +1096,9 @@ class TableScreen:
         headline = data.get("headline") or f"【{data['caller_name']}】抓【{data['target_name']}】說謊" # 大標題
         ui.blit_center(canvas, ui.text(ui.font_lg, headline, GREEN if call_ok else RED), (WIDTH // 2, ys[0])) # 第 1 行：誰抓誰 (成功綠字、失敗紅字)
         if data.get("gave_up"): # 放棄質疑：不翻牌
-            rev_str = f"放棄質疑，不翻牌（本局目標牌：{data.get('target_card', '')}）"
+            rev_str = f"放棄質疑，不翻牌（本輪目標牌：{data.get('target_card', '')}）"
         else:
-            rev_str = f"翻開牌面：{', '.join(data['revealed_cards'])}（本局目標牌：{data.get('target_card', '')}）" # 翻開的牌
+            rev_str = f"翻開牌面：{', '.join(data['revealed_cards'])}（本輪目標牌：{data.get('target_card', '')}）" # 翻開的牌
         ui.blit_center(canvas, ui.text(ui.font_md, rev_str, GOLD), (WIDTH // 2, ys[1])) # 第 2 行：翻牌結果
         if REALISTIC_EFFECTS: # 寫實模式：開槍的說法
             line3 = f"懲罰輪盤：【{data['loser_name']}】扣下板機 (第 {data['shots_fired']}/6 發)"

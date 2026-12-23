@@ -318,7 +318,7 @@ class LiarsBarApp:
     def _name(self, pid):
         return self.people.get(pid, {}).get("name", str(pid))
 
-    # 收到：翻牌結果 → 播放開槍動畫 (放棄質疑時伺服器不送 reveal)
+    # 收到：翻牌結果 → 播放開槍動畫 (放棄質疑時也會收到，但沒有牌面，gave_up 為 true)
     def on_reveal(self, data):
         if data["state_version"] <= self.version: # 舊的結果，忽略
             return
