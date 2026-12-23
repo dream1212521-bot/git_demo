@@ -224,6 +224,9 @@ class LiarsBarApp:
             kind, data = self.presentation.popleft()
             if kind == "action_ack":
                 self.action_acked = True
+            elif kind == "apply_pair":
+                # 這是客戶端內部的佇列項目，動畫播完才切到下一輪或結算。
+                self._apply_pair(data)
             else:
                 getattr(self, "on_" + kind)(data)
 
@@ -288,7 +291,17 @@ class LiarsBarApp:
         if self.action_acked:
             self.waiting_action = self.action_acked = False
         self.snapshots = {v: p for v, p in self.snapshots.items() if v > version} # 只保留更新的版本
+        # 收齊同一版本的公開狀態和手牌後，先比對前後兩版。
+        # 若玩家放棄質疑，讓大家先看完判定，不提前顯示下一輪的手牌。
+        if self._show_give_up(pair["state"]):
+            self.presentation.appendleft(("apply_pair", pair))
+            return
+        self._apply_pair(pair)
+
+    def _apply_pair(self, pair):
+        """將配對完成的狀態一次套用到畫面，不再次觸發同一段動畫。"""
         st = pair["state"]
+        version = st["state_version"]
         players = [dict(p, id=p["player_id"], shots_fired=p["risk_stage"], # 轉成畫面使用的欄位名稱
                         left=not p["connected"], is_bot=p.get("is_bot", False))
                    for p in st["players"]]
@@ -305,7 +318,6 @@ class LiarsBarApp:
         for p in players:
             self.people[p["id"]] = p # 記住每位玩家
         last = st["last_play"]
-        self._show_give_up(st, players)
         active = st["active_player_id"]
         duel = bool(last and sum(p["connected"] and p["alive"] and p["card_count"] > 0 for p in players) == 1) # 最終對決：有上一手，而且只剩一人持牌
         round_no = (self.room_state or {}).get("round", 0) # 結算時 round_id 可能是 null，沿用上一個輪數
@@ -342,19 +354,33 @@ class LiarsBarApp:
         if me and not me["is_host"] and not me["ready"]:
             self.send({"type": "ready", "ready": True})
 
-    def _show_give_up(self, state, players):
-        # B 的放棄質疑只公布新快照。由最終對決的受罰者風險遞增辨識結果。
+    def _show_give_up(self, state) -> bool:
+        """放棄質疑沒有 reveal，所有座位都依 Server 公開結果播放同一段動畫。"""
         previous = self.room_state
+        # 一般質疑已有翻牌動畫。略過斷線、跳版或單純換人造成的狀態變動。
         if (not previous or not previous["must_challenge"] or state["last_play"]
+                or state["state_version"] != previous["state_version"] + 1
                 or state["state_version"] == self.reveal_version
                 or state["phase"] not in ("PLAYER_TURN", "GAME_OVER")):
-            return
+            return False
         pid = previous["active_player_id"]
         before = next((p for p in previous["players"] if p["id"] == pid), None)
-        after = next((p for p in players if p["id"] == pid), None)
-        if before and after and after["risk_stage"] == before["risk_stage"] + 1:
-            stage = after["risk_stage"]
-            self.last_liar_summary = f"上回結果：【{after['name']}】放棄質疑（不翻牌，風險 {stage}/{RISK_STAGES}）"
+        after = next((p for p in state["players"] if p["player_id"] == pid), None)
+        if (not before or not after or not before["alive"] or not after["connected"]
+                or after["risk_stage"] != before["risk_stage"] + 1):
+            return False
+
+        # 只讀公開的風險格數與存活狀態，不看牌面，也不在客戶端抽籤。
+        stage = after["risk_stage"]
+        name = after["name"]
+        self.roulette_anim = {
+            "kind": "give_up", "start_time": time.monotonic(),
+            "name": name, "stage": stage, "eliminated": not after["alive"],
+            "game_over": state["phase"] == "GAME_OVER",
+        }
+        self.status_banner = f"【{name}】放棄質疑，本輪不翻牌"
+        self.last_liar_summary = f"上回結果：【{name}】放棄質疑（不翻牌，風險 {stage}/{RISK_STAGES}）"
+        return True
 
     # 用玩家 ID 查名字
     def _name(self, pid):
