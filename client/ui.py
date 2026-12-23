@@ -955,11 +955,15 @@ class TableScreen:
         app, ui = self.app, self.app.ui
         anim = app.roulette_anim # 判定動畫資料
         elapsed = time.monotonic() - anim["start_time"] if anim else 0.0 # 動畫已經播放幾秒
-        if anim and elapsed > ROULETTE_DURATION: # 超過 3.6 秒
-            app.roulette_anim = anim = None # 動畫結束
+        giving_up = bool(anim and anim.get("kind") == "give_up")
+        if anim and elapsed >= ROULETTE_DURATION:
+            # 本幀仍保留放棄質疑的結果畫面，下一幀才套用等候中的手牌。
+            app.roulette_anim = None
+            if not giving_up:
+                anim = None
 
         shake_x = shake_y = 0 # 畫面震動的偏移量
-        if REALISTIC_EFFECTS and anim and FIRE_TIME <= elapsed <= FIRE_TIME + 0.7 and anim["data"]["is_dead"]: # 中彈後的 0.7 秒內
+        if REALISTIC_EFFECTS and anim and not giving_up and FIRE_TIME <= elapsed <= FIRE_TIME + 0.7 and anim["data"]["is_dead"]: # 中彈後的 0.7 秒內
             shake_x, shake_y = random.randint(-12, 12), random.randint(-12, 12) # 隨機晃動，製造震動效果
 
         canvas = self.canvas # 先畫在畫布上
@@ -998,8 +1002,10 @@ class TableScreen:
         ui.blit_center(canvas, ui.text(ui.font_xs, f"已選 {len(app.selected_ids)} / 3 張", GOLD), (self.btn_play.centerx, self.btn_play.y - 13)) # 目前選了幾張
         ui.button(canvas, self.btn_liar, "抓謊 (LIAR!)", RED if (my_turn and st.get("last_play")) else GRAY) # 抓謊按鈕
 
-        if anim: # 有判定動畫
-            self.draw_roulette(canvas, anim, elapsed, ordered) # 畫動畫
+        if giving_up:
+            self.draw_give_up(canvas, anim, elapsed)
+        elif anim: # 一般質疑維持原本的翻牌動畫
+            self.draw_roulette(canvas, anim, elapsed, ordered)
 
         if app.game_over_msg and not anim: # 遊戲結束 (而且動畫播完了)
             canvas.blit(self.dim_overlay, (0, 0)) # 背景變暗
@@ -1118,6 +1124,59 @@ class TableScreen:
             ui.blit_center(canvas, ui.text(ui.font_sm, "等待房主返回大廳", GOLD), self.btn_back_lobby.center)
 
         ui.button(canvas, self.btn_over_leave, "退出房間", RED)
+
+    def draw_give_up(self, canvas, anim, elapsed):
+        """放棄質疑不顯示牌面。新的一格漸亮後，再公布伺服器的判定。"""
+        ui = self.app.ui
+        canvas.blit(self.dim_overlay, (0, 0))
+        cx = WIDTH // 2
+        # 以經過秒數計算進度，讓不同畫面更新率的電腦有相同節奏。
+        progress = min(1.0, max(0.0, elapsed / FIRE_TIME))
+        done = progress >= 1.0
+        top = 202 + round(20 * (1 - min(1.0, elapsed / 0.25)) ** 2)
+        panel = pygame.Rect(cx - 317, top, 634, 336)
+        pygame.draw.rect(canvas, (26, 32, 30), panel, border_radius=22)
+        pygame.draw.rect(canvas, (168, 135, 73), panel, 2, border_radius=22)
+
+        def label(font, text, color, y):
+            # 長暱稱縮到面板內，不能蓋住邊框。
+            image = ui.text(font, text, color)
+            limit = panel.width - 56
+            if image.get_width() > limit:
+                height = round(image.get_height() * limit / image.get_width())
+                image = pygame.transform.smoothscale(image, (limit, height))
+            ui.blit_center(canvas, image, (cx, top + y))
+
+        label(ui.font_sm, "最終對決　／　本輪不翻牌", GOLD, 37)
+        label(ui.font_lg, f"【{anim['name']}】放棄質疑", WHITE, 86)
+        stage = anim["stage"]
+        # 維持原有格數，只讓這次增加的格子由左到右填滿。
+        gap, width = 8, 74
+        left = cx - (RISK_STAGES * (width + gap) - gap) // 2
+        for index in range(RISK_STAGES):
+            cell = pygame.Rect(left + index * (width + gap), top + 145, width, 30)
+            pygame.draw.rect(canvas, (63, 70, 67), cell, border_radius=6)
+            if index < stage - 1:
+                pygame.draw.rect(canvas, RISK_COLORS[index], cell, border_radius=6)
+            elif index == stage - 1:
+                fill = cell.copy()
+                fill.width = round(width * progress * progress * (3 - 2 * progress))
+                if fill.width:
+                    pygame.draw.rect(canvas, RISK_COLORS[index], fill, border_radius=6)
+                pygame.draw.rect(canvas, GOLD, cell.inflate(6, 6), 2, border_radius=8)
+        label(ui.font_sm, f"風險進度　{stage if done else stage - 1} / {RISK_STAGES}", WHITE, 202)
+
+        if not done:
+            label(ui.font_md, "判定中…", GOLD, 264)
+            return
+        if not anim.get("sound_done"):
+            anim["sound_done"] = True
+            ui.assets.play("click")
+        out = anim["eliminated"]
+        label(ui.font_lg, "淘汰" if out else "存活", (255, 145, 120) if out else (135, 223, 166), 257)
+        hint = "即將公布勝利者" if anim["game_over"] else (
+            "接下來以觀戰身分留在牌桌" if out else "即將進入下一輪")
+        label(ui.font_sm, hint, GOLD, 301)
 
     def draw_roulette(self, canvas, anim, elapsed, ordered):
         """翻牌後標示受罰座位，用六格風險指示器呈現伺服器判定。"""
